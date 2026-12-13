@@ -1568,7 +1568,7 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 		if !strings.HasSuffix(strings.ToLower(savePath), "."+format) {
 			savePath += "." + format
 		}
-		if err := os.WriteFile(savePath, data, 0o644); err != nil {
+		if err := os.WriteFile(savePath, data, 0o600); err != nil {
 			return nil, fmt.Errorf("写入 findings 文件失败: %w", err)
 		}
 		return map[string]any{

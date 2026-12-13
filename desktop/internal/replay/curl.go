@@ -61,7 +61,7 @@ func isBareMethodToken(method string) bool {
 	}
 	for i := 0; i < len(method); i++ {
 		c := method[i]
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 			return false
 		}
 	}

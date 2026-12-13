@@ -159,9 +159,9 @@ jobs:
           retention-days: 7
 
   macos:
-    # macos-14 is Apple Silicon, so this publishes darwin-arm64. An Intel build
-    # needs macos-13 and the darwin-amd64 key; both can be published together
-    # because the manifest is keyed per platform.
+    # macos-15 is Apple Silicon, so this publishes darwin-arm64. An Intel build
+    # needs an Intel image label and the darwin-amd64 key; both can be published
+    # together because the manifest is keyed per platform.
     #
     # On by default. SKIP_MACOS=true (Settings → Secrets and variables →
     # Actions → Variables) pulls macOS from one release; the publish job then
@@ -169,7 +169,7 @@ jobs:
     # the manifest cannot end up disagreeing about which platforms exist.
     if: vars.SKIP_MACOS != 'true'
     needs: verify
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

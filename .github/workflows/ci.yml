@@ -182,7 +182,7 @@ jobs:
     #
     # The artifact is for a maintainer to install on a Mac, not for users:
     # nothing here reaches a release, and SKIP_MACOS does not affect it.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

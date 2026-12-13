@@ -651,7 +651,7 @@ func compress(data []byte) ([]byte, error) {
 	// Payloads below compressThreshold stay raw unless they already start with
 	// the gzip magic header (0x1f 0x8b), which decompressLimited would otherwise
 	// try to gunzip on read.
-	if len(data) < compressThreshold && !(len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b) {
+	if len(data) < compressThreshold && (len(data) < 2 || data[0] != 0x1f || data[1] != 0x8b) {
 		return data, nil
 	}
 	var buf bytes.Buffer
