@@ -20,6 +20,7 @@ describe("createRuntimeForPlatform", () => {
     const linuxRuntime = createRuntimeForPlatform("linux", "/res");
     expect(linuxRuntime.status()).toEqual({ frida: false, miniapp: false, devtools: false });
     await expect(linuxRuntime.start(62000)).rejects.toThrow("WxTap does not support the linux desktop runtime");
+    await expect(linuxRuntime.stop()).resolves.toBeUndefined();
   });
 });
 
