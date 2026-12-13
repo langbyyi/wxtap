@@ -1058,6 +1058,19 @@ describe("hooks/wxapi.js callback semantics", () => {
     expect(complete).toHaveBeenCalledTimes(1);
   });
 
+
+  it("keeps allow and still calls complete when a business callback throws", () => {
+    const { audit, wx } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+    const complete = vi.fn();
+    wx.request({ url: "https://api.test/throw", success: () => { throw new Error("business boom"); }, complete });
+    const id = audit.interceptDrain().pending[0].id;
+
+    expect(() => audit.interceptResolve(id, "allow")).not.toThrow();
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(audit.interceptDrain().decisions[0]).toMatchObject({ action: "allow" });
+  });
   it("releases a held response and its complete callback when interception stops", () => {
     const { audit, wx } = harness();
     audit.install();

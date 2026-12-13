@@ -93,6 +93,22 @@
     return dst;
   }
 
+  // User callbacks run inside our interception path. An exception there must
+  // not turn an allow into a block, skip complete, or abort the decision; log
+  // it and keep the interception state machine intact.
+  function invokeUserCallback(fn, context, arg) {
+    if (typeof fn !== 'function') return;
+    try {
+      fn.call(context, arg);
+    } catch (e) {
+      try {
+        if (window.console && typeof window.console.error === 'function') {
+          window.console.error('[WxTap] request callback error:', e && e.message ? e.message : e);
+        }
+      } catch (ignored) {}
+    }
+  }
+
   function pushRecord(record) {
     hookState.seq += 1;
     var seq = hookState.seq;
@@ -380,7 +396,7 @@
         appliedAction = action === 'timeout' ? 'timeout' : 'allow';
       }
       try {
-        entry.dispatch(effective, appliedAction);
+        entry.dispatch(effective, appliedAction, true);
       } catch (e) {
         var message = e && e.message ? e.message : String(e);
         settleBySeq(entry.seq, 'fail', undefined, message);
@@ -624,7 +640,7 @@
             // dispatch performs the actual call. Interception only defers this
             // function; allow/block/modify all end here so the capture,
             // callbacks and promise handling stay in one place.
-            var dispatch = function(overrides, interceptAction) {
+            var dispatch = function(overrides, interceptAction, safeCallbacks) {
               var effective = options;
               if (overrides && typeof overrides === 'object') {
                 effective = shallowCopy(options);
@@ -687,15 +703,15 @@
                   }
                   markResponse(action);
                   settleBySeq(seq, 'fail', undefined, err && err.errMsg ? err.errMsg : 'request:fail');
-                  if (origFail) origFail.call(callbackThis, err);
-                  if (origComplete) origComplete.call(callbackThis, err);
+                  invokeUserCallback(origFail, callbackThis, err);
+                  invokeUserCallback(origComplete, callbackThis, err);
                   return;
                 }
                 var out = overrides ? mergeResponse(response, overrides, false) : response;
                 markResponse(action);
                 settleBySeq(seq, 'success', safeClone(out));
-                if (entry.kind === 'success' && origSuccess) origSuccess.call(callbackThis, out);
-                if (origComplete) origComplete.call(callbackThis, out);
+                if (entry.kind === 'success') invokeUserCallback(origSuccess, callbackThis, out);
+                invokeUserCallback(origComplete, callbackThis, out);
               };
               var blockHeldResponse = function(entry, message) {
                 settled = true;
@@ -704,8 +720,8 @@
                 markResponse('block');
                 settleBySeq(entry.seq, 'fail', undefined, message);
                 var err = { errMsg: message };
-                if (origFail) origFail.call(callbackThis, err);
-                if (origComplete) origComplete.call(callbackThis, err);
+                invokeUserCallback(origFail, callbackThis, err);
+                invokeUserCallback(origComplete, callbackThis, err);
               };
 
               // Task-returning APIs (request/uploadFile/downloadFile/connectSocket)
@@ -729,7 +745,8 @@
                   }
                   settled = true;
                   settleBySeq(seq, 'success', safeClone(res), undefined);
-                  if (origSuccess) origSuccess.call(callbackThis, res);
+                  if (safeCallbacks) invokeUserCallback(origSuccess, callbackThis, res);
+                  else if (origSuccess) origSuccess.call(this, res);
                 };
                 callOpts.fail = function(err) {
                   if (settled || responseHold) return;
@@ -744,7 +761,8 @@
                   }
                   settled = true;
                   settleBySeq(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
-                  if (origFail) origFail.call(callbackThis, err);
+                  if (safeCallbacks) invokeUserCallback(origFail, callbackThis, err);
+                  else if (origFail) origFail.call(this, err);
                 };
                 if (origComplete || !origSuccess || !origFail) {
                   callOpts.complete = function(res) {
@@ -759,7 +777,8 @@
                         settleIfPending(seq, 'success', safeClone(res), undefined);
                       }
                     }
-                    if (origComplete) origComplete.call(callbackThis, res);
+                    if (safeCallbacks) invokeUserCallback(origComplete, callbackThis, res);
+                    else if (origComplete) origComplete.call(this, res);
                   };
                 }
                 passArg = callOpts;
