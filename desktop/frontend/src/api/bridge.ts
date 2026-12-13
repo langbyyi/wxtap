@@ -72,6 +72,7 @@ const supportedMethods = new Set([
   'ak.verify',
   // 资产清单（contracts/assets）：scan 异步受理后由 assets_progress 事件收尾。
   'assets.export',
+  'assets.import',
   'assets.list',
   'assets.scan',
   'cloud.call',
@@ -481,6 +482,9 @@ async function browserMock<T>(method: string, params?: Record<string, unknown>):
   if (method === 'assets.export') {
     const format = String((params as { format?: string } | undefined)?.format ?? 'json');
     return { ok: true, path: `C:/wxtap-preview/assets.${format}` } as T;
+  }
+  if (method === 'assets.import') {
+    return { ok: true, path: 'C:/wxtap-preview/httpx.jsonl', summary: { tool: 'httpx', records: 12, imported: 9, matched: 9, unmatched: 2, invalid: 1, duplicates: 0, truncated: 0, byTool: { httpx: 12 } } } as T;
   }
 
   // wxapi.poll 的响应契约是数组（没有记录就是空数组）；预览模式返回 {ok:true}

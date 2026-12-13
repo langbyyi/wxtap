@@ -65,7 +65,7 @@ stdio 模式由 MCP 客户端持有标准输入与输出，收到协议请求才
 | 云 / 重放 | `miniapp_cloud_captures` `miniapp_cloud_scan` `wxapi_replay` `miniapp_http_request` | 主动验证假设；`wxapi_replay` 的 `ok` 已在接口边界归一化（调用失败即 `ok:false`），`status` 取值为 `success` / `fail` / `complete`；云函数直呼使用 `miniapp_evaluate` 调用 `wx.cloud.callFunction`（`await_promise:true`） |
 | 工程树 / 官方端点 | `code_tree` `wxopen_endpoints` `wxopen_call` | `code_tree` 单次返回反编译工程的顶层结构与根路径；wxopen 两项列出官方端点清单并按次携带凭据探测（配合 `ak_verify` 完成验活链路，凭据不落盘） |
 | 报告 | `findings_export` | 把 `scan_dir` / `miniapp_scan_sensitive` 已返回的 findings 渲染成 JSON / SARIF 2.1.0 文本：默认脱敏、保留稳定指纹；`total_findings` 大于返回条数时标记 `incomplete`；超过 4 MB 拒绝，改用 GUI 导出 |
-| 资产清单 | `asset_scan` `asset_list` `asset_export` | 从反编译代码、最近 500 条流量与云函数名三类来源构建接口资产清单（`asset_scan` 异步受理，`asset_list` 分页读取）；`asset_export` 按 nuclei/httpx/json/txt/csv 直接回传 content（超 64KB 截断并标注 `totalBytes`），不弹保存对话框 |
+| 资产清单 | `asset_scan` `asset_list` `asset_export` `asset_import` | 从反编译代码、最近 500 条流量与云函数名三类来源构建接口资产清单（`asset_scan` 异步受理，`asset_list` 分页读取）；`asset_export` 按 nuclei/httpx/json/txt/csv 直接回传 content（超 64KB 截断并标注 `totalBytes`），不弹保存对话框；`asset_import` 把本机 httpx/nuclei 结果文件按 URL 匹配进清单，返回 matched/unmatched/invalid/duplicates/truncated 明细 |
 | 流量单条 | `traffic_curl` `traffic_replay` | `traffic_curl` 把最近 500 条里的一条捕获记录渲染成 bash/cmd 两种 curl 命令行（保持捕获时的原始头大小写，体走 `--data-raw`；敏感头的值与体里的身份证/手机号默认打码），给 Repeater/脚本重放做起点；`traffic_replay` 按捕获原文对真实后端重放一次（实际发出的报文不打码，回给 agent 的响应体默认打码；openWorld，走 replayUpstreamProxy，响应体 ≤4KB 截断），与 `wxapi_replay` 的分工：那个在页内以小程序环境重放 wx 调用，这个在进程内验证「服务端认不认这份头」。记录不在窗口内回 `记录不存在`。`traffic.exportHar` 走原生保存对话框，不接入 MCP |
 
 每个工具带 **annotations**（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`），agent 据此规划调用并判断安全边界。

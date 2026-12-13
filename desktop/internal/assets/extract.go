@@ -126,6 +126,26 @@ func classifyKind(scheme, path string) string {
 	return KindAPI
 }
 
+// MatchKey is the method-agnostic identity used to attach external scanner
+// results (httpx / nuclei): scheme://host/path with query values dropped.
+func MatchKey(raw string) (string, bool) {
+	p, ok := parseObservedURL(raw)
+	if !ok {
+		return "", false
+	}
+	return p.scheme + "|" + p.host + "|" + p.path, true
+}
+
+// DisplayURL is the safe display form of an observed URL (query reduced to
+// keys): used when echoing scanner URLs back to an agent.
+func DisplayURL(raw string) string {
+	p, ok := parseObservedURL(raw)
+	if !ok {
+		return raw
+	}
+	return p.display
+}
+
 // dedupKey is the asset identity: query values are deliberately absent, so
 // the same path hit with different parameters merges into one asset.
 func dedupKey(method, scheme, host, path string) string {

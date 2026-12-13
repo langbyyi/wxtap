@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -19,7 +20,7 @@ const auditResultCap = 64 << 10
 // auditToolNames 是审计工具面的成员表：tools/list 的定义与测试都认这一份，
 // 避免定义与断言各写一遍名单然后漂移。
 var auditToolNames = []string{
-	"asset_scan", "asset_list", "asset_export", "traffic_curl", "traffic_replay",
+	"asset_scan", "asset_list", "asset_export", "asset_import", "traffic_curl", "traffic_replay",
 }
 
 // auditToolDefs is the tools/list half of the audit surface, kept beside the
@@ -51,6 +52,8 @@ func auditToolDefs() []toolDef {
 				"format": map[string]any{"type": "string", "enum": []string{"nuclei", "httpx", "json", "txt", "csv"}},
 				"kind":   str, "host": str, "query": str,
 			}, "format")},
+		{Name: "asset_import", Description: "把外部 httpx / nuclei 结果文件（JSON 或 JSONL，本机绝对路径）导入当前资产清单：按 scheme://host/path 匹配资产并附加 status/title/tech 或 template-id/severity/name，重复导入幂等。需要先构建清单（asset_scan 异步，先 asset_list 确认 total）。返回 summary：records/imported/matched/unmatched/invalid/duplicates/truncated/byTool 与前 20 条 unmatchedUrls；不静默丢弃任何记录。导入结果写入本地清单存档，重建清单时按资产 ID 继承",
+			InputSchema: schema(map[string]any{"path": str, "appid": str}, "path")},
 		{Name: "traffic_curl", Description: "把一条已捕获流量记录渲染成 curl 命令行：bash（单引号转义，*nix）与 cmd（双引号转义，Windows）两个等价形式，-k 与重放客户端的「不校验 TLS」立场一致；头保持捕获时的原始大小写，体走 --data-raw。敏感头的值与体里的身份证/手机号默认打码（redact:false 出原值）。按记录 id 查找，找不到回 {ok:false,error:\"记录不存在\"}",
 			InputSchema: schema(map[string]any{"id": str, "redact": boolean}, "id")},
 		{Name: "traffic_replay", Description: "重放一条已捕获的流量记录：以捕获时的原始方法、URL 与头对真实后端再发一次（走 GUI 设置里的 replayUpstreamProxy，不校验 TLS），响应体 ≤4KB 直接返回、超出截断并带 truncated:true——实际发出的请求保持捕获原文，回给 agent 的响应体默认打码（redact:false 出原值）。与 wxapi_replay 的分工：那个在页内以小程序自身环境重放 wx 调用，这个在 WxTap 进程内按捕获原文重放 HTTP，适合验证「服务端认不认这份头」。按记录 id 查找，找不到回 {ok:false,error:\"记录不存在\"}。会向真实服务端发请求——只对被授权测试的环境使用",
@@ -87,6 +90,12 @@ func (s *Server) callAuditTool(ctx context.Context, name string, raw json.RawMes
 		}
 		capAuditContent(result)
 		return result, nil
+	case "asset_import":
+		path, _ := provided["path"].(string)
+		if strings.TrimSpace(path) == "" {
+			return nil, fmt.Errorf("missing required argument \"path\"")
+		}
+		return s.appCall(ctx, "assets.import", whitelist(provided, "path", "appid"))
 	case "traffic_curl":
 		id, _ := provided["id"].(string)
 		if id == "" {

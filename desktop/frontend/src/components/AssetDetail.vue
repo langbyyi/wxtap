@@ -6,7 +6,8 @@ import { copyText } from '../utils/notify';
 // 资产详情块：完整 URL、标签、来源列表、流量记录跳转。明细表的行展开与
 // 结构树/页面分组的叶子详情共用，形状与 AssetsView 的 AssetItem 子集一致。
 type AssetSource = { type: string; ref: string };
-type AssetLike = { kind?: string; url: string; host: string; path: string; tags?: string[]; sources: AssetSource[]; trafficSeen?: boolean };
+type AssetExternal = { tool: string; status?: number; title?: string; tech?: string[]; templateId?: string; name?: string; severity?: string; matchedAt?: string };
+type AssetLike = { kind?: string; url: string; host: string; path: string; tags?: string[]; sources: AssetSource[]; trafficSeen?: boolean; external?: AssetExternal[] };
 
 const props = defineProps<{ asset: AssetLike }>();
 const router = useRouter();
@@ -45,6 +46,17 @@ function copyUrl() {
         <li v-if="!asset.sources.length" class="status-line">无来源记录</li>
       </ul>
     </div>
+    <div v-if="asset.external?.length" class="detail-external" data-testid="asset-external">
+      <strong>外部扫描（{{ asset.external.length }}）</strong>
+      <ul>
+        <li v-for="(item, index) in asset.external" :key="index">
+          <span class="record-badge">{{ item.tool }}</span>
+          <template v-if="item.tool === 'httpx'"> {{ item.status || '?' }} · {{ item.title || '无标题' }}</template>
+          <template v-else> {{ item.templateId || '未知模板' }}<template v-if="item.name"> · {{ item.name }}</template><template v-if="item.severity"> [{{ item.severity }}]</template></template>
+          <span v-if="item.tech?.length" class="external-tech"> · {{ item.tech.join(' / ') }}</span>
+        </li>
+      </ul>
+    </div>
     <div class="detail-actions">
       <button class="ghost small" data-testid="asset-copy-url" type="button" @click="copyUrl">复制 URL</button>
       <button v-if="hasTraffic" class="ghost small" data-testid="asset-open-traffic" type="button" @click="openInTraffic">在流量记录中查看</button>
@@ -77,6 +89,13 @@ function copyUrl() {
   overflow-wrap: anywhere;
   padding-left: 1.1rem;
 }
+
+.detail-external ul {
+  margin: .25rem 0 0;
+  overflow-wrap: anywhere;
+  padding-left: 1.1rem;
+}
+.external-tech { color: var(--muted); }
 
 .detail-actions {
   display: flex;

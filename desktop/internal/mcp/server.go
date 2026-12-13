@@ -327,6 +327,7 @@ var idempotentTools = map[string]bool{
 	"navigator_guard": true,
 	"debugger_enable": true, "debugger_pause_on_exceptions": true,
 	"miniapp_decompile": true,
+	"asset_import":      true,
 }
 
 // openWorldTools reach beyond WxTap and the debugged miniapp: they talk to
@@ -857,7 +858,7 @@ var leanCatalog = map[string]bool{
 	"navigator_guard": true, "navigator_visit": true, "navigator_blocked_redirects": true,
 	// 审计面：资产清单与流量单条全部上榜。traffic_appids 是选 appId/appid
 	// 的入口（traffic_list 的过滤、asset_scan 的目标都靠它），不能缺席。
-	"asset_scan": true, "asset_list": true, "asset_export": true,
+	"asset_scan": true, "asset_list": true, "asset_export": true, "asset_import": true,
 	"traffic_appids": true,
 	"traffic_curl":   true, "traffic_replay": true,
 	// 离线审计。
@@ -1090,7 +1091,7 @@ func (s *Server) callTool(req *request) *response {
 		if err != nil {
 			return ok(req, toolError(err.Error()))
 		}
-	case "asset_scan", "asset_list", "asset_export", "traffic_curl", "traffic_replay":
+	case "asset_scan", "asset_list", "asset_export", "asset_import", "traffic_curl", "traffic_replay":
 		result, err = s.callAuditTool(ctx, params.Name, params.Arguments)
 		if err != nil {
 			return ok(req, toolError(err.Error()))

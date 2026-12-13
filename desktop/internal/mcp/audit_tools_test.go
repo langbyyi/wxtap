@@ -197,6 +197,10 @@ func TestAuditToolAnnotationsMatchTheirBehavior(t *testing.T) {
 			if annotations.ReadOnly || annotations.Destructive || annotations.OpenWorld {
 				t.Fatalf("%s 写内存清单，不得标只读: %+v", name, annotations)
 			}
+		case "asset_import":
+			if annotations.ReadOnly || annotations.Destructive || annotations.OpenWorld || !annotations.Idempotent {
+				t.Fatalf("%s 写本地清单存档但可重复导入: %+v", name, annotations)
+			}
 		default:
 			if !annotations.ReadOnly || annotations.OpenWorld || annotations.Destructive {
 				t.Fatalf("%s 应为纯只读: %+v", name, annotations)
@@ -216,4 +220,35 @@ func auditDescription(name string) string {
 		}
 	}
 	return ""
+}
+
+// asset_import 必须转发 path/appid，且未声明的参数不能穿透到 IPC。
+func TestAssetImportForwardsWhitelistedArguments(t *testing.T) {
+	bridge := &auditBridge{payloads: map[string]any{"assets.import": map[string]any{"ok": true, "summary": map[string]any{"imported": 2}}}}
+	server := New(Deps{AppBridge: bridge})
+
+	params, _ := json.Marshal(map[string]any{"name": "asset_import", "arguments": map[string]any{
+		"path": "C:/in/httpx.jsonl", "appid": "wx1", "format": "drop-me",
+	}})
+	resp := server.callTool(&request{ctx: context.Background(), Params: params})
+	if resp.Error != nil {
+		t.Fatalf("asset_import error: %s", resp.Error.Message)
+	}
+	if len(bridge.calls) != 1 || bridge.calls[0].method != "assets.import" {
+		t.Fatalf("calls = %+v", bridge.calls)
+	}
+	args := bridge.calls[0].args
+	if args["path"] != "C:/in/httpx.jsonl" || args["appid"] != "wx1" {
+		t.Fatalf("args = %#v", args)
+	}
+	if _, leaked := args["format"]; leaked {
+		t.Fatalf("undeclared argument leaked: %#v", args)
+	}
+
+	bad, _ := json.Marshal(map[string]any{"name": "asset_import", "arguments": map[string]any{"appid": "wx1"}})
+	resp = server.callTool(&request{ctx: context.Background(), Params: bad})
+	envelope, _ := resp.Result.(map[string]any)
+	if envelope["isError"] != true || len(bridge.calls) != 1 {
+		t.Fatalf("missing path must be rejected before forwarding: %#v calls=%d", envelope, len(bridge.calls))
+	}
 }

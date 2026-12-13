@@ -502,6 +502,33 @@ describe('AssetsView', () => {
     expect(wrapper.get('[data-testid="assets-export-notice"]').text()).toContain('已取消导出：用户取消');
   });
 
+  // 外部结果导入：目标 appid 随请求发出，回包的记录去向必须原样展示。
+  it('imports external scanner results into the current inventory', async () => {
+    call.mockImplementation((method: string) => {
+      if (method === 'config.load') return Promise.resolve({ assetTargetAppID: 'wx-preview' });
+      if (method === 'code.projects') return Promise.resolve({ projects: [{ appid: 'wx-preview', name: '预览小程序', path: 'C:/out/wx-preview' }] });
+      if (method === 'assets.list') return Promise.resolve({ ok: true, total: 2, hosts: [{ host: 'api.example.com', count: 1 }], items: assetsItems, appid: 'wx-preview' });
+      if (method === 'assets.import') {
+        return Promise.resolve({
+          ok: true, path: 'C:/in/httpx.jsonl',
+          summary: { tool: 'httpx', records: 5, imported: 3, matched: 3, unmatched: 1, invalid: 1, duplicates: 0, truncated: 0 },
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    const wrapper = mount(AssetsView);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="assets-import"]').trigger('click');
+    await flushPromises();
+    expect(call).toHaveBeenCalledWith('assets.import', { appid: 'wx-preview' });
+    const notice = wrapper.get('[data-testid="assets-import-notice"]').text();
+    expect(notice).toContain('已导入 3 条');
+    expect(notice).toContain('未匹配 1');
+    expect(notice).toContain('无效 1');
+    expect(notice).toContain('httpx');
+  });
+
   it('shows the empty-state guidance before any inventory exists', async () => {
     call.mockImplementation((method: string) => {
       if (method === 'assets.list') return Promise.resolve({ ok: true, total: 0, hosts: [], items: [] });

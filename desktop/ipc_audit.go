@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/langbyyi/wxtap/desktop/internal/api/ipc"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -39,6 +40,34 @@ func (a *App) registerAuditHandlers(r *ipc.Router) {
 			return nil, err
 		}
 		return a.audit.AssetsExport(args)
+	})
+	// GUI 不给路径时由壳层选文件；MCP 直接带 path 调用，跳过原生对话框。
+	r.Register("assets.import", func(_ context.Context, params json.RawMessage) (any, error) {
+		var args ipc.AssetsImportParams
+		if err := json.Unmarshal(params, &args); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(args.Path) == "" {
+			wctx := a.wailsContext()
+			if wctx == nil {
+				return nil, errors.New("当前环境没有可用的文件选择对话框")
+			}
+			path, err := wailsruntime.OpenFileDialog(wctx, wailsruntime.OpenDialogOptions{
+				Title: "选择 httpx / nuclei 结果文件",
+				Filters: []wailsruntime.FileFilter{
+					{DisplayName: "扫描结果 (*.json, *.jsonl, *.txt)", Pattern: "*.json;*.jsonl;*.txt"},
+					{DisplayName: "所有文件", Pattern: "*.*"},
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			if path == "" {
+				return map[string]any{"ok": false, "reason": "用户取消"}, nil
+			}
+			args.Path = path
+		}
+		return a.audit.AssetsImport(args)
 	})
 	r.Register("traffic.curl", func(ctx context.Context, params json.RawMessage) (any, error) {
 		var args ipc.TrafficAuditParams

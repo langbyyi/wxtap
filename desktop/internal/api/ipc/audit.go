@@ -88,26 +88,36 @@ func (s *AuditService) assetArchiveDir() string {
 // caller surfaces failures: an unreadable or stale archive is equivalent to
 // having never built.
 func (s *AuditService) restoreArchive(appid string) {
-	appid = strings.TrimSpace(appid)
-	if appid == "" || ValidateAppID(appid) != nil {
+	inventory, builtAt := s.loadArchive(appid)
+	if inventory == nil {
 		return
+	}
+	s.mu.Lock()
+	s.inventory = inventory
+	s.builtAppID = strings.TrimSpace(appid)
+	s.builtAt = builtAt
+	s.mu.Unlock()
+}
+
+// loadArchive reads one archived inventory. A missing, unreadable or stale
+// archive is the same as "never built".
+func (s *AuditService) loadArchive(appid string) (*assets.Inventory, time.Time) {
+	appid = strings.TrimSpace(appid)
+	if appid == "" || ValidateAppID(appid) != nil || s.config == nil {
+		return nil, time.Time{}
 	}
 	data, err := os.ReadFile(filepath.Join(s.assetArchiveDir(), appid+".json"))
 	if err != nil {
-		return
+		return nil, time.Time{}
 	}
 	var archive struct {
 		Inventory *assets.Inventory `json:"inventory"`
 		BuiltAt   time.Time         `json:"builtAt"`
 	}
 	if err := json.Unmarshal(data, &archive); err != nil || archive.Inventory == nil {
-		return
+		return nil, time.Time{}
 	}
-	s.mu.Lock()
-	s.inventory = archive.Inventory
-	s.builtAppID = appid
-	s.builtAt = archive.BuiltAt
-	s.mu.Unlock()
+	return archive.Inventory, archive.BuiltAt
 }
 
 // saveArchive persists the built inventory under the target's appid so the
@@ -115,7 +125,7 @@ func (s *AuditService) restoreArchive(appid string) {
 // appid are not archived: there is no program the archive could claim.
 func (s *AuditService) saveArchive(appid string, inventory *assets.Inventory, builtAt time.Time) {
 	appid = strings.TrimSpace(appid)
-	if appid == "" || ValidateAppID(appid) != nil || inventory == nil {
+	if appid == "" || ValidateAppID(appid) != nil || inventory == nil || s.config == nil {
 		return
 	}
 	payload, err := json.Marshal(struct {
@@ -311,6 +321,13 @@ func (s *AuditService) runAssetsScan(ctx context.Context, params AssetsScanParam
 		fail(err.Error())
 		return
 	}
+	// 外部扫描结果按资产 ID 随重建继承：重建清单不能把已导入的 httpx/nuclei
+	// 证据一并丢掉。
+	if params.AppID != "" {
+		if previous, _ := s.loadArchive(params.AppID); previous != nil {
+			assets.MergeExternal(inventory, previous)
+		}
+	}
 	builtAt := time.Now().UTC()
 	s.mu.Lock()
 	s.inventory = inventory
@@ -440,6 +457,81 @@ func (s *AuditService) AssetsExport(params AssetsExportParams) (map[string]any, 
 		return map[string]any{"ok": false, "reason": "用户取消"}, nil
 	}
 	return map[string]any{"ok": true, "path": path}, nil
+}
+
+// maxAssetsImportBytes bounds one external result file: scanner output beyond
+// this size is better filtered before import than parsed into memory.
+const maxAssetsImportBytes = 32 << 20
+
+// AssetsImportParams are the assets.import arguments. Path is required from
+// non-GUI callers; the GUI leaves it empty and lets the shell open a picker.
+type AssetsImportParams struct {
+	Path  string `json:"path"`
+	AppID string `json:"appid"`
+}
+
+// AssetsImport attaches httpx / nuclei results to the current inventory and
+// persists the updated archive. The summary distinguishes matched, unmatched,
+// invalid, duplicate and truncated records instead of reporting a bare count.
+func (s *AuditService) AssetsImport(params AssetsImportParams) (map[string]any, error) {
+	path := strings.TrimSpace(params.Path)
+	if path == "" {
+		return map[string]any{"ok": false, "error": "请选择要导入的结果文件"}, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return nil, fmt.Errorf("结果文件不可读: %s", path)
+	}
+	if info.Size() > maxAssetsImportBytes {
+		return nil, fmt.Errorf("结果文件过大（%d MB，上限 32 MB）", info.Size()>>20)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取结果文件失败: %w", err)
+	}
+
+	appid := strings.TrimSpace(params.AppID)
+	if appid != "" {
+		if err := ValidateAppID(appid); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	current := s.inventory
+	builtAppID := s.builtAppID
+	builtAt := s.builtAt
+	s.mu.Unlock()
+	if current == nil {
+		return map[string]any{"ok": false, "error": "请先构建资产清单"}, nil
+	}
+	if builtAppID != "" && appid != "" && appid != builtAppID {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("当前清单属于 %s，请先切换到该小程序再导入", builtAppID)}, nil
+	}
+	// 导入在副本上完成，再整体替换：列表请求可能在读同一份清单，不能原地
+	// 追加 External 造成数据竞争。
+	working := cloneAssetInventory(current)
+	summary, err := assets.ImportResults(working, data)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.inventory = working
+	s.mu.Unlock()
+	s.saveArchive(builtAppID, working, builtAt)
+	return map[string]any{"ok": true, "path": path, "summary": summary}, nil
+}
+
+// cloneAssetInventory copies the items and each asset's external slice so an
+// import can be applied without mutating a list another request is reading.
+func cloneAssetInventory(inventory *assets.Inventory) *assets.Inventory {
+	items := make([]assets.Asset, len(inventory.Items))
+	copy(items, inventory.Items)
+	for i := range items {
+		if len(items[i].External) > 0 {
+			items[i].External = append([]assets.ExternalResult(nil), items[i].External...)
+		}
+	}
+	return &assets.Inventory{Items: items, Total: inventory.Total, ByKind: inventory.ByKind, Hosts: inventory.Hosts}
 }
 
 // TrafficAuditParams names one stored record for traffic.curl / traffic.replay.

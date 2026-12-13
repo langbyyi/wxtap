@@ -18,6 +18,19 @@ export type AssetSource = {
   ref: string;
 };
 
+// 一条外部扫描证据（httpx / nuclei），由 assets.import 附加。
+export type AssetExternal = {
+  tool: 'httpx' | 'nuclei' | string;
+  status?: number;
+  title?: string;
+  tech?: string[];
+  templateId?: string;
+  name?: string;
+  severity?: string;
+  matchedAt?: string; // 扫描器原始 URL（保留查询值）
+  importedAt?: string; // RFC3339
+};
+
 // 一个去重后的端点。同一端点跨次构建 ID 不变（fnv-1a64 over kind|method|scheme|host|path）。
 export type AssetItem = {
   id: string;
@@ -32,6 +45,7 @@ export type AssetItem = {
   lastSeen: string; // RFC3339
   tags?: string[];
   trafficSeen: boolean; // 抓包流量里出现过（hits 算代码出现次数，判断不了这个）
+  external?: AssetExternal[]; // httpx/nuclei 导入结果，单资产最多 20 条
 };
 
 // host 汇总的一行：多少个资产落在同一台主机上。
@@ -55,8 +69,7 @@ export type AssetsPage = {
 // assets.scan 的受理：ok:false + error:"没有可用来源" 表示三类来源全空。
 // 请求参数：dir（反编译目录）、appid（流量收窄到单个小程序，建议传）、
 // includeTraffic（默认 true）、cloudFns（云函数名列表）。
-export type AssetsScanAccepted = {
-  ok: boolean;
+export type AssetsScanAccepted = {  ok: boolean;
   async?: boolean;
   taskId?: string;
   error?: string;
@@ -98,4 +111,26 @@ export type AssetsExportContent = {
   ok: boolean;
   content?: string;
   error?: string;
+};
+
+// assets.import 的结果：每条记录只落在一个去向里，未匹配 URL 回传前 20 条。
+export type AssetImportSummary = {
+  tool: 'httpx' | 'nuclei' | 'mixed' | 'unknown' | string;
+  records: number;
+  imported: number;
+  matched: number;
+  unmatched: number;
+  invalid: number;
+  duplicates: number;
+  truncated: number;
+  byTool?: Record<string, number>;
+  unmatchedUrls?: string[];
+};
+
+export type AssetsImportResult = {
+  ok: boolean;
+  path?: string;
+  reason?: string; // 「用户取消」
+  error?: string;
+  summary?: AssetImportSummary;
 };

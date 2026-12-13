@@ -12,6 +12,7 @@ import { notify } from '../utils/notify';
 
 // ---- 契约类型（contracts/assets）：形状以后端唯一权威契约为准 ----
 type AssetSource = { type: string; ref: string };
+type AssetExternal = { tool: string; status?: number; title?: string; tech?: string[]; templateId?: string; name?: string; severity?: string; matchedAt?: string };
 
 type AssetItem = {
   id: string;
@@ -26,6 +27,7 @@ type AssetItem = {
   lastSeen: string;
   tags?: string[];
   trafficSeen: boolean;
+  external?: AssetExternal[];
 };
 
 // assets.list 的一页：hosts 汇总只反映后端当前的全量，与当页内容无关。
@@ -35,6 +37,20 @@ type AssetsPage = { ok: boolean; total?: number; hosts?: Array<{ host: string; c
 type ScanAccepted = { ok: boolean; async?: boolean; taskId?: string; error?: string };
 // assets.export save:true：{ok:true, path} | {ok:false, reason:'用户取消'}
 type ExportResult = { ok: boolean; path?: string; reason?: string; error?: string };
+// assets.import：导入 httpx/nuclei 结果后回 summary（记录去向必须可解释）。
+type ImportSummary = {
+  tool: string;
+  records: number;
+  imported: number;
+  matched: number;
+  unmatched: number;
+  invalid: number;
+  duplicates: number;
+  truncated: number;
+  byTool?: Record<string, number>;
+  unmatchedUrls?: string[];
+};
+type ImportResult = { ok: boolean; path?: string; reason?: string; error?: string; summary?: ImportSummary };
 type AssetsProgressEvent = { status: 'working' | 'done' | 'error'; current: number; total: number; message?: string };
 // 全局 task 事件（engine store 同款载荷）：assets_progress 丢失时的完成兜底。
 type TaskEvent = { id: string; phase?: string; message?: string; error?: string };
@@ -194,9 +210,11 @@ const pageExpanded = ref<Set<string>>(new Set());
 const treeLoading = ref(false);
 const treeTruncated = ref(0);
 
-// ---- 导出 ----
+// ---- 导出 / 导入 ----
 const exporting = ref(false);
 const exportNotice = ref('');
+const importing = ref(false);
+const importNotice = ref('');
 
 let disposed = false;
 let buildTimer: ReturnType<typeof setInterval> | undefined;
@@ -687,6 +705,40 @@ async function exportAssets(event: Event) {
   }
 }
 
+// ---- assets.import：壳层弹文件选择，后端按 URL 匹配并回 summary ----
+async function importResults() {
+  if (importing.value || !targetAppID.value) return;
+  importing.value = true;
+  importNotice.value = '';
+  buildError.value = '';
+  try {
+    const result = await backend.call<ImportResult>('assets.import', { appid: targetAppID.value });
+    if (disposed) return;
+    if (result?.ok && result.summary) {
+      const summary = result.summary;
+      const parts = [
+        `已导入 ${summary.imported} 条`,
+        `匹配 ${summary.matched}`,
+        `未匹配 ${summary.unmatched}`,
+        `无效 ${summary.invalid}`,
+        `重复 ${summary.duplicates}`,
+      ];
+      if (summary.truncated) parts.push(`超出上限 ${summary.truncated}`);
+      importNotice.value = `${parts.join('，')}（${summary.tool}）`;
+      notify(importNotice.value, summary.unmatched || summary.invalid ? 'info' : 'success');
+      reload();
+    } else if (result?.reason) {
+      importNotice.value = `已取消导入：${result.reason}`;
+    } else {
+      notify(result?.error || '导入失败', 'error');
+    }
+  } catch (reason) {
+    if (!disposed) notify(`导入失败：${messageOf(reason)}`, 'error');
+  } finally {
+    if (!disposed) importing.value = false;
+  }
+}
+
 // ---- 行详情：完整 URL + tags + sources（同一时间只开一条）----
 function toggleExpand(id: string) {
   expandedId.value = expandedId.value === id ? '' : id;
@@ -848,6 +900,7 @@ onBeforeUnmount(() => {
             <button data-testid="assets-view-pages" type="button" :class="{ active: viewMode === 'pages' }" @click="switchView('pages')">按页面</button>
             <button data-testid="assets-view-table" type="button" :class="{ active: viewMode === 'table' }" @click="switchView('table')">明细表</button>
           </div>
+          <button data-testid="assets-import" type="button" class="ghost" :disabled="importing || !targetAppID" title="导入 httpx / nuclei 的 JSON/JSONL 结果，按 scheme://host/path 匹配清单资产" @click="importResults">{{ importing ? '导入中…' : '导入结果' }}</button>
           <label class="check-inline">导出
             <select data-testid="assets-export-format" aria-label="选择导出格式" :disabled="exporting" @change="exportAssets">
               <option value="">选择格式…</option>
@@ -870,6 +923,7 @@ onBeforeUnmount(() => {
       </header>
 
       <p v-if="exportNotice" data-testid="assets-export-notice" class="status-line notice-line panel-notice" role="status">{{ exportNotice }}</p>
+      <p v-if="importNotice" data-testid="assets-import-notice" class="status-line notice-line panel-notice" role="status">{{ importNotice }}</p>
       <ErrorState v-if="listError" class="panel-notice" :message="listError" retryable @retry="reload" />
 
       <!-- 结构树 / 按页面：两视图共用同一套行渲染，靠 activeRows 切换内容 -->

@@ -73,7 +73,7 @@ v1.0.4 已实现暂停策略、H5 目标发现、隔离的临时验证与常驻 
 
 证据：`desktop/internal/assets/export.go` 已输出 nuclei/httpx 目标列表；当前资产模型有来源、命中数和 `trafficSeen`，没有外部扫描结果导入服务。URL 查询值已归一化为键，代码中推断的方法可为 `*`，这些目标不等于完整可重放请求。
 
-建议：新增功能优先做**用户选择的本地 JSONL 结果导入**，将 httpx 的状态/标题、nuclei 的规则与命中证据关联回指定 AppID 的资产。保留外部结果的原始 URL，并对归一化冲突、未匹配和过期结果明确计数。运行扫描器属于另一项需求，不与结果导入捆绑。
+建议：新增功能优先做**用户选择的本地 JSONL 结果导入**，将 httpx 的状态/标题、nuclei 的规则与命中证据关联回指定 AppID 的资产。保留外部结果的原始 URL，并对归一化冲突、未匹配和过期结果明确计数。运行扫描器属于另一项需求，不与结果导入捆绑。实现进展见 §12。
 
 落点：`internal/assets/`、`internal/api/ipc/audit.go`、`AssetsView.vue`。验收：同域名不同方法/路径不会误合并；跨 AppID 不串档；非法或超大 JSONL 有行号错误及大小限制；重复导入有确定的幂等规则。
 
@@ -195,3 +195,12 @@ CDP 行为依据官方 [Debugger 协议定义](https://github.com/ChromeDevTools
 - GUI：结果面板新增 JSON/SARIF 选择、“脱敏”开关与导出按钮；后端负责保存对话框与落盘，前端不获得任意文件写入能力。导出的是本次扫描的全量结果，不受表格筛选影响。
 - MCP：新增 `findings_export`，把 `scan_dir` / `miniapp_scan_sensitive` 已返回的 findings 渲染成文本，默认脱敏，支持 `total_findings` 标记不完整；超过 4 MB 拒绝并提示改用 GUI。
 - 验证：Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，44 个文件 / 556 项用例全过，生产构建通过。Core 未改动。未执行真实微信 E2E，未重新生成安装包。
+
+## 12. 第六批实现：外部 httpx/nuclei 结果回流
+
+- 资产模型新增 `external`：每条外部证据记录 tool、httpx 的 status/title/tech 或 nuclei 的 templateId/name/severity、scanner 原始 matchedAt 与导入时间；不保存请求参数。
+- 新增 `internal/assets/import.go`：接受 JSONL、JSON 数组与拼接 JSON；按 `scheme://host/path`（忽略方法、丢弃查询值）匹配资产，一条命中可附到同端点的多个方法变体。记录去向分成 imported / matched / unmatched / invalid / duplicates / truncated，未匹配 URL 回传前 20 条；单资产最多保留 20 条外部证据。
+- 重复导入幂等：同一 tool/status/title/template/matchedAt 不再追加；重建清单时通过稳定资产 ID 继承已导入证据（`MergeExternal`），不会因重新构建丢失。
+- GUI：资产面板新增「导入结果」，壳层弹文件选择（`*.json;*.jsonl;*.txt`），完成后显示各去向计数并刷新清单；清单属于别的 appid 时明确拒绝，避免串档。
+- MCP：新增 `asset_import {path, appid?}`，只接受本机路径并转发同一 IPC 实现；参数白名单只放行 path/appid。
+- 验证：Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，44 个文件 / 558 项用例全过，生产构建通过。Core 未改动。未执行真实微信 E2E，未重新生成安装包。

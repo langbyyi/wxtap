@@ -34,6 +34,21 @@ type Source struct {
 	Ref  string `json:"ref"`
 }
 
+// ExternalResult is one piece of evidence imported from an external scanner
+// (httpx / nuclei) and attached to an asset. Raw request parameters are never
+// stored: only the scanner's own observations.
+type ExternalResult struct {
+	Tool       string    `json:"tool"`
+	Status     int       `json:"status,omitempty"`
+	Title      string    `json:"title,omitempty"`
+	Tech       []string  `json:"tech,omitempty"`
+	TemplateID string    `json:"templateId,omitempty"`
+	Name       string    `json:"name,omitempty"`
+	Severity   string    `json:"severity,omitempty"`
+	MatchedAt  string    `json:"matchedAt,omitempty"`
+	ImportedAt time.Time `json:"importedAt"`
+}
+
 // Asset is one deduplicated endpoint. ID is fnv-1a64 over
 // kind|method|scheme|host|path (hex), so the same endpoint yields the same ID
 // across runs. URL is the display form: fragment stripped, host lowercased,
@@ -56,6 +71,9 @@ type Asset struct {
 	// source cap may drop traffic sources from the visible list, so the
 	// verdict needs a dedicated field.
 	TrafficSeen bool `json:"trafficSeen"`
+	// External holds evidence imported from httpx / nuclei (see ImportResults).
+	// It is bounded per asset and survives inventory rebuilds by asset ID.
+	External []ExternalResult `json:"external,omitempty"`
 }
 
 // HostStat counts how many assets resolve to one host.

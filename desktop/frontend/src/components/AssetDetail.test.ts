@@ -96,4 +96,29 @@ describe('AssetDetail', () => {
     await wrapper.get('[data-testid="asset-copy-url"]').trigger('click');
     expect(copyText).toHaveBeenCalledWith('https://api.example.com/v1/login', 'URL');
   });
+
+  // 导入的外部结果必须能在详情里看到，否则「导入了什么」只能靠通知一闪而过。
+  it('shows imported httpx and nuclei evidence', () => {
+    const wrapper = mount(AssetDetail, {
+      props: {
+        asset: {
+          url: 'https://api.example.com/v1/user',
+          host: 'api.example.com',
+          path: '/v1/user',
+          sources: [{ type: 'code', ref: 'app.js' }],
+          external: [
+            { tool: 'httpx', status: 200, title: '用户中心', tech: ['nginx', 'vue'] },
+            { tool: 'nuclei', templateId: 'exposed-panel', name: 'Exposed admin panel', severity: 'high' },
+          ],
+        },
+      },
+    });
+    const external = wrapper.get('[data-testid="asset-external"]').text();
+    expect(external).toContain('外部扫描（2）');
+    expect(external).toContain('200');
+    expect(external).toContain('用户中心');
+    expect(external).toContain('nginx / vue');
+    expect(external).toContain('exposed-panel');
+    expect(external).toContain('[high]');
+  });
 });
