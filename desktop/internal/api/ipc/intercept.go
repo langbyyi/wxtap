@@ -192,8 +192,12 @@ func (s *InterceptService) Start(params InterceptStartParams) (InterceptState, e
 
 	s.mu.Lock()
 	if s.polling {
+		same := s.timeoutMs == timeoutMs && s.requests == requests && s.responses == params.Responses
 		s.mu.Unlock()
-		return s.State(), nil
+		if same {
+			return s.State(), nil
+		}
+		return s.State(), fmt.Errorf("拦截已开启（timeoutMs/requests/responses 不同）；请先停止再以新配置开启")
 	}
 	s.mu.Unlock()
 
@@ -239,24 +243,62 @@ func (s *InterceptService) Start(params InterceptStartParams) (InterceptState, e
 	return s.State(), nil
 }
 
-// Stop disables interception; pending calls are auto-allowed by the page.
-func (s *InterceptService) Stop() InterceptState {
+// Stop disables interception; pending calls are auto-allowed by the page. The
+// stop is only reported as successful after the page acknowledges the disable:
+// if that evaluation fails, the service keeps its enabled state and polling so
+// the UI does not claim a stop that never happened.
+func (s *InterceptService) Stop() (InterceptState, error) {
 	s.mu.Lock()
+	if !s.enabled {
+		s.mu.Unlock()
+		return s.State(), nil
+	}
 	cancel := s.cancel
 	s.cancel = nil
-	s.enabled = false
-	s.requests = false
-	s.responses = false
 	s.polling = false
-	s.pending = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+
 	ctx, done := context.WithTimeout(context.Background(), 2*time.Second)
-	defer done()
-	_, _ = s.evaluate(ctx, `JSON.stringify(window.wxApiAudit && window.wxApiAudit.setIntercept ? window.wxApiAudit.setIntercept({enabled:false}) : {ok:false})`)
-	return s.State()
+	_, err := s.evaluate(ctx, `JSON.stringify(window.wxApiAudit && window.wxApiAudit.setIntercept ? window.wxApiAudit.setIntercept({enabled:false}) : {ok:false})`)
+	done()
+	if err != nil {
+		// The page may still hold requests: keep the session alive and resume
+		// polling so a later stop/resolve can still reach it.
+		runCtx, runCancel := context.WithCancel(context.Background())
+		s.mu.Lock()
+		s.polling = true
+		s.cancel = runCancel
+		s.lastError = "停止拦截失败: " + err.Error()
+		s.mu.Unlock()
+		go s.poll(runCtx, runCancel)
+		return s.State(), fmt.Errorf("停止拦截失败: %w", err)
+	}
+
+	// Disabling auto-allows pending calls in the page; drain the resulting
+	// decisions so "stop" is visible in the history instead of silently
+	// releasing requests.
+	drainCtx, drainDone := context.WithTimeout(context.Background(), 2*time.Second)
+	if value, drainErr := s.evaluate(drainCtx, `JSON.stringify(window.wxApiAudit && window.wxApiAudit.interceptDrain ? window.wxApiAudit.interceptDrain() : {available:false})`); drainErr == nil {
+		if result, parseErr := parseInterceptResult(value); parseErr == nil {
+			s.mu.Lock()
+			s.appendHistoryLocked(decodeDecisions(result["decisions"]))
+			s.mu.Unlock()
+		}
+	}
+	drainDone()
+
+	s.mu.Lock()
+	s.enabled = false
+	s.requests = false
+	s.responses = false
+	s.pending = nil
+	s.lastError = ""
+	s.mu.Unlock()
+	s.publish()
+	return s.State(), nil
 }
 
 // State returns a copy of the current snapshot.
@@ -310,7 +352,7 @@ func (s *InterceptService) Resolve(params InterceptResolveParams) (map[string]an
 					}
 					patch["header"] = header
 				}
-				if len(params.Data) > 0 && string(params.Data) != "null" {
+				if len(params.Data) > 0 {
 					var data any
 					if err := json.Unmarshal(params.Data, &data); err != nil {
 						return nil, fmt.Errorf("data 不是合法 JSON")
@@ -343,7 +385,7 @@ func (s *InterceptService) Resolve(params InterceptResolveParams) (map[string]an
 				}
 				patch["header"] = header
 			}
-			if len(params.Data) > 0 && string(params.Data) != "null" {
+			if len(params.Data) > 0 {
 				var data any
 				if err := json.Unmarshal(params.Data, &data); err != nil {
 					return nil, fmt.Errorf("data 不是合法 JSON")
@@ -434,6 +476,12 @@ func (s *InterceptService) poll(ctx context.Context, cancel context.CancelFunc) 
 				continue
 			}
 			if available, _ := result["available"].(bool); !available {
+				// The hook died with a page realm: pending entries belong to
+				// that realm and can never be resolved. Keep polling so a
+				// re-installed hook is picked up, but do not show dead ids.
+				s.mu.Lock()
+				s.pending = nil
+				s.mu.Unlock()
 				s.setLastError("wxapi 钩子随页面重建消失，等待重新安装")
 				continue
 			}
@@ -473,14 +521,19 @@ func (s *InterceptService) applyPoll(result map[string]any) {
 
 	s.mu.Lock()
 	s.pending = pending
-	for _, decision := range decisions {
-		s.history = append(s.history, decision)
+	s.appendHistoryLocked(decisions)
+	s.mu.Unlock()
+	s.publish()
+}
+
+func (s *InterceptService) appendHistoryLocked(decisions []InterceptDecision) {
+	if len(decisions) == 0 {
+		return
 	}
+	s.history = append(s.history, decisions...)
 	if len(s.history) > interceptHistoryCap {
 		s.history = s.history[len(s.history)-interceptHistoryCap:]
 	}
-	s.mu.Unlock()
-	s.publish()
 }
 
 func decodePending(raw any) []InterceptPending {

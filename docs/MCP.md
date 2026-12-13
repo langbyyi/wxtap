@@ -73,7 +73,7 @@ stdio 模式由 MCP 客户端持有标准输入与输出，收到协议请求才
 
 ### 脱敏
 
-动态读面（`hook_drain` / `hook_wait` / `miniapp_cloud_captures` / `traffic_records` / `traffic_get_body` / `traffic_curl` / `traffic_replay` / `miniapp_get_storage`（含旧名 `miniapp_get_storage_key`）/ `miniapp_console_log` / `miniapp_page_stack`）**默认打码**，`redact:false` 才出原值，回包以 `redacted` 字段如实标注。规则：键名命中敏感表（token / cookie / auth / session / ticket / openid / unionid / phone / mobile / idcard / password / secret / credential 等）即掩值——字符串保留头尾形状、容器只报形状，键名与结构保留；键名未命中时按值形状兜底（11 位手机号、18 位证件号）。打码只在 MCP 边界做：GUI 与实际重放报文保持捕获原文。`miniapp_call` 的摘要形态天然不带实值，无 `redact` 参数。
+动态读面（`hook_drain` / `hook_wait` / `miniapp_cloud_captures` / `traffic_records` / `traffic_get_body` / `traffic_curl` / `traffic_replay` / `miniapp_get_storage`（含旧名 `miniapp_get_storage_key`）/ `miniapp_console_log` / `miniapp_page_stack`）**默认打码**，`redact:false` 才出原值，回包以 `redacted` 字段如实标注。规则：键名命中敏感表（token / cookie / auth / session / ticket / openid / unionid / phone / mobile / idcard / password / secret / credential 等）即掩值——字符串保留头尾形状、容器只报形状，键名与结构保留；键名未命中时按值形状兜底（11 位手机号、18 位证件号）。打码只在 MCP 边界做：GUI 与实际重放报文保持捕获原文。`miniapp_call` 的摘要形态天然不带实值，无 `redact` 参数。`intercept_pending` 是刻意例外：改写请求/响应需要原始值，它返回捕获原文，仅用于已授权的测试。
 
 刻意排除在暴露面之外的 IPC 方法（删除类、自由配置、消费语义的 poll 等）不在工具表中，见 `docs/MODULE_MAP.md` 的排除清单。
 

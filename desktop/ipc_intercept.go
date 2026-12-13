@@ -39,7 +39,7 @@ func (a *App) registerInterceptHandlers(r *ipc.Router) {
 		if a.intercept == nil {
 			return nil, fmt.Errorf("拦截服务不可用")
 		}
-		return a.intercept.Stop(), nil
+		return a.intercept.Stop()
 	})
 	r.Register("wxapi.interceptState", func(context.Context, json.RawMessage) (any, error) {
 		if a.intercept == nil {

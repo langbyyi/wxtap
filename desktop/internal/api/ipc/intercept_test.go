@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -101,7 +102,10 @@ func TestInterceptStartPollResolveAndStop(t *testing.T) {
 		t.Fatalf("pending not cleared: %+v", service.State().Pending)
 	}
 
-	stopped := service.Stop()
+	stopped, err := service.Stop()
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
 	if stopped.Enabled || stopped.Polling || len(stopped.Pending) != 0 {
 		t.Fatalf("stopped state = %+v", stopped)
 	}
@@ -255,5 +259,76 @@ func TestInterceptStartRequiresAPhase(t *testing.T) {
 	requests := false
 	if _, err := service.Start(InterceptStartParams{Requests: &requests, Responses: false}); err == nil {
 		t.Fatal("starting with neither phase must fail")
+	}
+}
+
+func TestInterceptStopKeepsStateWhenPageDisableFails(t *testing.T) {
+	core := &fakeInterceptCore{pending: true}
+	service := NewInterceptService(core, nil)
+	if _, err := service.Start(InterceptStartParams{}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	core.mu.Lock()
+	core.fail = errors.New("page gone")
+	core.mu.Unlock()
+
+	state, err := service.Stop()
+	if err == nil {
+		t.Fatal("failed disable must surface an error")
+	}
+	if !state.Enabled || !state.Polling {
+		t.Fatalf("state must stay enabled after failed stop: %+v", state)
+	}
+
+	core.mu.Lock()
+	core.fail = nil
+	core.mu.Unlock()
+	state, err = service.Stop()
+	if err != nil {
+		t.Fatalf("retry stop: %v", err)
+	}
+	if state.Enabled || state.Polling {
+		t.Fatalf("stopped state = %+v", state)
+	}
+}
+
+func TestInterceptStartRejectsChangedConfigWhileRunning(t *testing.T) {
+	service := NewInterceptService(&fakeInterceptCore{}, nil)
+	if _, err := service.Start(InterceptStartParams{TimeoutMs: 5000}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := service.Start(InterceptStartParams{TimeoutMs: 5000}); err != nil {
+		t.Fatalf("same config must be idempotent: %v", err)
+	}
+	responses := true
+	if _, err := service.Start(InterceptStartParams{TimeoutMs: 5000, Responses: responses}); err == nil {
+		t.Fatal("changed config must be refused")
+	}
+	_, _ = service.Stop()
+}
+
+func TestInterceptModifyAcceptsNullData(t *testing.T) {
+	core := &fakeInterceptCore{pending: true}
+	service := NewInterceptService(core, nil)
+	if _, err := service.Start(InterceptStartParams{}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer service.Stop()
+	waitIntercept(t, func() bool { return len(service.State().Pending) == 1 })
+	url := "https://api.test/null-body"
+	data := []byte("null")
+	if _, err := service.Resolve(InterceptResolveParams{ID: "i1", Action: "modify", URL: &url, Data: data}); err != nil {
+		t.Fatalf("null data must be a valid override: %v", err)
+	}
+	core.mu.Lock()
+	defer core.mu.Unlock()
+	found := false
+	for _, expression := range core.calls {
+		if strings.Contains(expression, "interceptResolve") && strings.Contains(expression, `"data":null`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("null data missing from expressions: %v", core.calls)
 	}
 }

@@ -657,9 +657,13 @@
               var origFail = typeof effective.fail === 'function' ? effective.fail : null;
               var origComplete = typeof effective.complete === 'function' ? effective.complete : null;
               var hasCb = !!(origSuccess || origFail || origComplete);
-              var callbackThis = this;
+              var callbackThis = frameWx;
               var responseHold = null;
-              var responseDone = false;
+              // settle guards success/fail duplicates; completeDelivered is
+              // separate so a success/fail never swallows the caller's complete
+              // callback (WeChat calls success → complete).
+              var settled = false;
+              var completeDelivered = false;
               var interceptResponses = api.name === 'request' && hookState.interceptEnabled && hookState.interceptResponses && hookState.replayingCount === 0;
 
               var markResponse = function(action) {
@@ -670,7 +674,8 @@
               // settle a held response: they update the traffic record, invoke
               // the captured callbacks and suppress the later complete frame.
               var deliverHeldResponse = function(entry, action, overrides) {
-                responseDone = true;
+                settled = true;
+                completeDelivered = true;
                 responseHold = null;
                 var response = entry.response || {};
                 var failed = entry.isFail || (entry.kind === 'complete' && /:fail/i.test(response.errMsg || ''));
@@ -693,7 +698,8 @@
                 if (origComplete) origComplete.call(callbackThis, out);
               };
               var blockHeldResponse = function(entry, message) {
-                responseDone = true;
+                settled = true;
+                completeDelivered = true;
                 responseHold = null;
                 markResponse('block');
                 settleBySeq(entry.seq, 'fail', undefined, message);
@@ -711,7 +717,7 @@
               if (hasCb || TASK_APIS[api.name]) {
                 var callOpts = overrides && typeof overrides === 'object' ? shallowCopy(effective) : shallowCopy(options);
                 callOpts.success = function(res) {
-                  if (responseDone || responseHold) return;
+                  if (settled || responseHold) return;
                   if (interceptResponses) {
                     responseHold = holdResponse({
                       seq: seq, appId: frameAppId, api: api.name,
@@ -721,12 +727,12 @@
                     });
                     return;
                   }
-                  responseDone = true;
+                  settled = true;
                   settleBySeq(seq, 'success', safeClone(res), undefined);
-                  if (origSuccess) origSuccess.call(this, res);
+                  if (origSuccess) origSuccess.call(callbackThis, res);
                 };
                 callOpts.fail = function(err) {
-                  if (responseDone || responseHold) return;
+                  if (settled || responseHold) return;
                   if (interceptResponses) {
                     responseHold = holdResponse({
                       seq: seq, appId: frameAppId, api: api.name,
@@ -736,30 +742,24 @@
                     });
                     return;
                   }
-                  responseDone = true;
+                  settled = true;
                   settleBySeq(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
-                  if (origFail) origFail.call(this, err);
+                  if (origFail) origFail.call(callbackThis, err);
                 };
                 if (origComplete || !origSuccess || !origFail) {
                   callOpts.complete = function(res) {
-                    if (responseDone || responseHold) return;
-                    if (interceptResponses) {
-                      responseHold = holdResponse({
-                        seq: seq, appId: frameAppId, api: api.name,
-                        url: effective.url || '', method: effective.method || 'GET',
-                        response: res, kind: 'complete', isFail: /:fail/i.test(res && res.errMsg || ''),
-                        deliver: deliverHeldResponse, block: blockHeldResponse
-                      });
-                      return;
+                    if (completeDelivered || responseHold) return;
+                    completeDelivered = true;
+                    if (!settled) {
+                      settled = true;
+                      var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
+                      if (/:fail/i.test(errMsg)) {
+                        settleIfPending(seq, 'fail', undefined, errMsg);
+                      } else {
+                        settleIfPending(seq, 'success', safeClone(res), undefined);
+                      }
                     }
-                    responseDone = true;
-                    var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
-                    if (/:fail/i.test(errMsg)) {
-                      settleIfPending(seq, 'fail', undefined, errMsg);
-                    } else {
-                      settleIfPending(seq, 'success', safeClone(res), undefined);
-                    }
-                    if (origComplete) origComplete.call(this, res);
+                    if (origComplete) origComplete.call(callbackThis, res);
                   };
                 }
                 passArg = callOpts;

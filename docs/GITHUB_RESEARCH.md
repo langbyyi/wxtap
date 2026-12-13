@@ -212,4 +212,5 @@ CDP 行为依据官方 [Debugger 协议定义](https://github.com/ChromeDevTools
 - Go 侧 `internal/api/ipc/intercept.go` 维护 enabled/requests/responses/timeout/pending/history 快照，300 ms 轮询页面 `interceptDrain`；检测到页面 enabled 丢失时按相同阶段配置重新 arm（realm 重建后恢复）。`resolve` 按 pending 的 phase 校验：请求改写校验 URL/Method，响应改写校验 status 100–599 / header 对象 / errMsg，未知 id 与空改写拒绝。
 - IPC：`wxapi.interceptStart/Stop/State/Resolve`，状态变化发 `wxapi_intercept` 事件；GUI 在 WxAPI 页新增拦截面板（请求/响应开关、超时、待处理列表、请求 URL/Method 与响应 Status/errMsg、Header/Data 编辑、放行/改写/阻断、最近决策）。
 - MCP：`intercept_start/stop/pending/resolve` 直通同一 IPC；`intercept_pending` 只读，`start/stop` 标为可重复。工具描述声明请求/响应阶段、超时与自动放行语义。
-- 验证：Core 27 个文件 / 431 项测试通过（含 5 条响应拦截用例与超时用例），`npm run lint`、`tsc` 与 bundle RPC 校验通过；Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，45 个文件 / 564 项用例全过，生产构建通过。未执行真实微信 E2E，未重新生成安装包。
+- 审查修复：拆开 success/fail 与 complete 的交付标志，`success+complete` / `fail+complete` 不再吞掉 `complete`；`Stop` 必须等页面确认禁用成功才置为停止，失败时保留启用态并继续轮询，成功时再 drain 一次最终决策；钩子丢失时清空已失效 pending；已开启时用不同配置再次 `start` 会明确报错；`data:null` 可作为改写值；`intercept_pending` 按产品决策保持原值读面（改写需要原文）。
+- 验证：Core 27 个文件 / 435 项测试通过（含请求/响应拦截、complete 交付与超时用例），`npm run lint`、`tsc` 与 bundle RPC 校验通过；Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，45 个文件 / 564 项用例全过，生产构建通过。未执行真实微信 E2E，未重新生成安装包。

@@ -114,6 +114,7 @@ function createHarness(options: { bridge?: TestBridge } = {}) {
       if (options.__fail) {
         if (options.fail) {
           options.fail({ errMsg: "request:fail timeout" });
+          options.complete?.({ errMsg: "request:fail timeout" });
         } else {
           options.complete?.({ errMsg: "request:fail timeout" });
         }
@@ -127,6 +128,7 @@ function createHarness(options: { bridge?: TestBridge } = {}) {
         return Promise.resolve({ statusCode: 200, data: "both" });
       }
       options.success?.({ statusCode: 200, data: "ok" });
+      options.complete?.({ errMsg: "request:ok" });
       return undefined;
     },
     getSystemInfoSync: () => ({ platform: "windows" }),
@@ -1016,5 +1018,57 @@ describe("hooks/wxapi.js response interception", () => {
     const snapshot = audit.interceptDrain();
     expect(snapshot.pending).toHaveLength(0);
     expect(snapshot.decisions[0]).toMatchObject({ phase: "response", note: "等待超时，自动放行" });
+  });
+});
+
+describe("hooks/wxapi.js callback semantics", () => {
+  it("still calls complete after success when interception is off", () => {
+    const { audit, wx } = harness();
+    audit.install();
+    const success = vi.fn();
+    const complete = vi.fn();
+    wx.request({ url: "https://api.test/x", success, complete });
+    expect(success).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("still calls complete after fail when interception is off", () => {
+    const { audit, wx } = harness();
+    audit.install();
+    const fail = vi.fn();
+    const complete = vi.fn();
+    wx.request({ url: "https://api.test/x", fail, complete, __fail: true });
+    expect(fail).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("delivers success and complete exactly once after allowing a held response", () => {
+    const { audit, wx } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+    const success = vi.fn();
+    const complete = vi.fn();
+    wx.request({ url: "https://api.test/x", success, complete });
+    expect(success).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+
+    const id = audit.interceptDrain().pending[0].id;
+    audit.interceptResolve(id, "allow");
+    expect(success).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a held response and its complete callback when interception stops", () => {
+    const { audit, wx } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+    const success = vi.fn();
+    const complete = vi.fn();
+    wx.request({ url: "https://api.test/stop", success, complete });
+    expect(success).not.toHaveBeenCalled();
+
+    audit.setIntercept({ enabled: false });
+    expect(success).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
   });
 });
