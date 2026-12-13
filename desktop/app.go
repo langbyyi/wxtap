@@ -55,6 +55,7 @@ type App struct {
 	configStore   *ipc.ConfigStore
 	hookStoreOnce *ipc.HookStore
 	audit         *ipc.AuditService
+	intercept     *ipc.InterceptService
 	dataBase      string
 	logger        *operationLog
 	cloudAPI      *cloudapi.Server
@@ -267,6 +268,9 @@ func (a *App) shutdown(context.Context) {
 	// 正在关闭的数据库继续打请求。
 	if a.audit != nil {
 		a.audit.Close()
+	}
+	if a.intercept != nil {
+		a.intercept.Close()
 	}
 	if a.navigatorCtl != nil {
 		a.navigatorCtl.StopAutoVisit()

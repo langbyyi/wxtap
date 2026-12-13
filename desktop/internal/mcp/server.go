@@ -189,6 +189,11 @@ type passThrough struct {
 var PassThroughTools = map[string]passThrough{
 	// 界面同名能力的直通：agent 与 GUI 走同一条 IPC 方法，两侧看到同一份实现。
 	"traffic_stats": {Method: "traffic.stats"},
+	// 请求拦截：页面侧持有 wx.request，决策经同一份服务往返。
+	"intercept_start":   {Method: "wxapi.interceptStart", Args: []string{"timeoutMs", "requests", "responses"}},
+	"intercept_stop":    {Method: "wxapi.interceptStop"},
+	"intercept_pending": {Method: "wxapi.interceptState"},
+	"intercept_resolve": {Method: "wxapi.interceptResolve", Args: []string{"id", "action", "url", "method", "header", "data", "status", "errMsg"}, Required: []string{"id", "action"}},
 	// 库里有哪些小程序（appid + 记录数 + 已知名字）：traffic_list 的 appId 与
 	// asset_scan 的 appid 都靠它来选，没有它 agent 只能从单条记录里猜 appid。
 	"traffic_appids":             {Method: "traffic.appids"},
@@ -289,7 +294,8 @@ type toolAnnotations struct {
 var readOnlyTools = map[string]bool{
 	"traffic_list": true, "traffic_get_body": true, "traffic_stats": true, "traffic_appids": true,
 	"engine_status": true, "hook_drain": true, "hook_stats": true, "findings_export": true,
-	"wechat_status": true, "node_status": true,
+	"intercept_pending": true,
+	"wechat_status":     true, "node_status": true,
 	"miniapp_list": true, "targets_list": true, "targets_probe": true,
 	"navigator_page_stack": true, "navigator_auto_visit_state": true, "navigator_blocked_redirects": true,
 	"code_projects": true, "code_list_dir": true, "paths_get": true,
@@ -328,6 +334,7 @@ var idempotentTools = map[string]bool{
 	"debugger_enable": true, "debugger_pause_on_exceptions": true,
 	"miniapp_decompile": true,
 	"asset_import":      true,
+	"intercept_start":   true, "intercept_stop": true,
 }
 
 // openWorldTools reach beyond WxTap and the debugged miniapp: they talk to
@@ -590,6 +597,18 @@ func (s *Server) tools() []toolDef {
 			InputSchema: schema(map[string]any{
 				"name": map[string]any{"type": "string", "enum": []string{"wxapi", "cloud"}},
 			}, "name")},
+		{Name: "intercept_start", Description: "Hold wx.request calls and/or their responses for review (allow / edit / block). Requires the wxapi hook to be installed: start capture first (hook_start {name:'wxapi'}). requests defaults to true; set requests:false with responses:true to review only responses. While a request is held it is NOT sent and its callbacks do not fire; a held success/fail/complete callback is not delivered. Every held item auto-allows after timeoutMs (default 8000, 500..60000) and the decision is reported. Poll intercept_pending and resolve ids with intercept_resolve. Stopping or reloading the page auto-allows everything still held",
+			InputSchema: schema(map[string]any{"timeoutMs": integer, "requests": boolean, "responses": boolean})},
+		{Name: "intercept_pending", Description: "Read the interception snapshot: enabled/requests/responses/timeoutMs, the currently held items (phase request|response, id, url, method, header, data, response payload, ageMs) and recent decisions (allow/modify/block + note such as timeout). Read-only — resolve through intercept_resolve",
+			InputSchema: schema(map[string]any{})},
+		{Name: "intercept_resolve", Description: "Resolve one held request or response: allow (deliver the captured call/response), block (request: never send, caller's fail receives request:fail blocked by WxTap; response: deliver request:fail response blocked by WxTap) or modify. Request modify takes url/method/header/data; response modify takes status/header/data (success) or errMsg (failure). The traffic record is updated to what was actually delivered and marked with the action. Rejects unknown ids, empty modify patches and out-of-range status",
+			InputSchema: schema(map[string]any{
+				"id": str, "action": map[string]any{"type": "string", "enum": []string{"allow", "modify", "block"}},
+				"url": str, "method": str, "header": map[string]any{"type": "object"}, "data": map[string]any{},
+				"status": integer, "errMsg": str,
+			}, "id", "action")},
+		{Name: "intercept_stop", Description: "Stop holding requests. Every pending call is auto-allowed and its decision is reported; further wx.request calls pass through untouched. Idempotent",
+			InputSchema: schema(map[string]any{})},
 		{Name: "hook_drain", Description: "Read captured wxapi/cloud records after afterSeq (cursor-paged; nextSeq feeds back; default page 50 records, each with full bodies — keep paging the cursor instead of raising the limit) plus settled-record updates for async calls whose outcome landed after their record was drained — feed nextUpdateSeq back, otherwise the oldest batch is re-read on every call. waitMs>0 blocks server-side until a new record lands (or timeout) — use it after triggering a flow instead of polling. Records are masked by default (tokens/cookies/phones/IDs) — redact:false for raw values. Empty until hook_start; a fresh hook_start also clears the page buffer, so afterSeq=0 reads only this capture window",
 			InputSchema: schema(map[string]any{
 				"name":     map[string]any{"type": "string", "enum": []string{"wxapi", "cloud"}},
@@ -842,6 +861,7 @@ var leanCatalog = map[string]bool{
 	"targets_probe": true,
 	// 采集与流量。
 	"hook_start": true, "hook_stop": true, "hook_drain": true,
+	"intercept_start": true, "intercept_stop": true, "intercept_pending": true, "intercept_resolve": true,
 	"traffic_records": true, "traffic_get_body": true, "scan_dir": true, "findings_export": true,
 	// UI 与运行时。
 	"miniapp_screenshot": true, "miniapp_click": true, "miniapp_type": true,

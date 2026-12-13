@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DrainQueue, UpdateQueue } from "./drain.js";
 
@@ -59,6 +59,17 @@ type HookApi = {
   drain(afterSeq: number, limit: number, afterUpdateSeq?: number, updateLimit?: number): DrainPage;
   clearHookedCalls(): void;
   replay(apiName: string, options: Record<string, unknown>): void;
+  setIntercept(options: { enabled?: boolean; timeoutMs?: number; requests?: boolean; responses?: boolean }): { ok: boolean; enabled: boolean; requests: boolean; responses: boolean; timeoutMs: number; pending: number };
+  interceptDrain(): {
+    available: boolean;
+    enabled: boolean;
+    requests: boolean;
+    responses: boolean;
+    timeoutMs: number;
+    pending: Array<{ id: string; seq: number; phase: string; isFail: boolean; url: string; method: string; header: Record<string, unknown>; data: unknown; response?: Record<string, unknown> }>;
+    decisions: Array<{ id: string; phase?: string; action: string; note?: string; url?: string; method?: string }>;
+  };
+  interceptResolve(id: string, action: string, patch?: Record<string, unknown>): { ok: boolean; id?: string; action?: string; error?: string };
 };
 
 type TestBridge = {
@@ -68,6 +79,8 @@ type TestBridge = {
 type RequestOptions = {
   url?: string;
   method?: string;
+  data?: unknown;
+  header?: Record<string, unknown>;
   success?: (result: unknown) => void;
   fail?: (error: unknown) => void;
   complete?: (result: unknown) => void;
@@ -797,5 +810,211 @@ describe("hooks/wxapi.js call timing", () => {
     expect(page.records).toHaveLength(1);
     expect(page.updates).toHaveLength(1);
     expect(page.updates[0].update).toMatchObject({ status: "fail", error: "request:fail timeout" });
+  });
+});
+
+describe("hooks/wxapi.js request interception", () => {
+  it("holds wx.request until the shell allows it, then captures the original call", () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+    expect(audit.setIntercept({ enabled: true, timeoutMs: 5000 })).toMatchObject({ ok: true, enabled: true, timeoutMs: 5000 });
+
+    const success = vi.fn();
+    wx.request({ url: "https://api.test/hold", method: "POST", data: { uid: 1 }, header: { "X-A": "1" }, success });
+
+    expect(calls.length).toBe(0);
+    const pending = audit.interceptDrain();
+    expect(pending.pending).toHaveLength(1);
+    expect(pending.pending[0]).toMatchObject({ url: "https://api.test/hold", method: "POST", data: { uid: 1 } });
+
+    const id = pending.pending[0].id;
+    expect(audit.interceptResolve(id, "allow")).toMatchObject({ ok: true, id, action: "allow" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://api.test/hold");
+    expect(success).toHaveBeenCalled();
+
+    const decisions = audit.interceptDrain().decisions;
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ id, action: "allow" });
+
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({ status: "success", data: { intercepted: "allow" } });
+  });
+
+  it("applies URL, method, header and body overrides and records what was sent", () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000 });
+    wx.request({ url: "https://api.test/original", method: "GET", data: { a: 1 } });
+    const id = audit.interceptDrain().pending[0].id;
+
+    expect(audit.interceptResolve(id, "modify", {
+      url: "https://api.test/changed",
+      method: "PUT",
+      header: { "X-Intercepted": "yes" },
+      data: { b: 2 },
+    })).toMatchObject({ ok: true });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ url: "https://api.test/changed", method: "PUT", data: { b: 2 }, header: { "X-Intercepted": "yes" } });
+
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({
+      name: "PUT https://api.test/changed",
+      data: { url: "https://api.test/changed", method: "PUT", data: { b: 2 }, intercepted: "modify", original: { url: "https://api.test/original", method: "GET" } },
+    });
+  });
+
+  it("blocks without invoking the original and reports the failure to the caller", () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000 });
+    const fail = vi.fn();
+    const complete = vi.fn();
+    wx.request({ url: "https://api.test/blocked", method: "POST", fail, complete });
+
+    const id = audit.interceptDrain().pending[0].id;
+    expect(audit.interceptResolve(id, "block")).toMatchObject({ ok: true, action: "block" });
+    expect(calls).toHaveLength(0);
+    expect(fail).toHaveBeenCalledWith({ errMsg: "request:fail blocked by WxTap" });
+    expect(complete).toHaveBeenCalled();
+
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({ status: "fail", error: "request:fail blocked by WxTap" });
+  });
+
+  it("auto-allows a pending call after the timeout and reports why", async () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 500 });
+    wx.request({ url: "https://api.test/slow", method: "GET" });
+    expect(audit.interceptDrain().pending).toHaveLength(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    expect(calls).toHaveLength(1);
+    const snapshot = audit.interceptDrain();
+    expect(snapshot.pending).toHaveLength(0);
+    expect(snapshot.decisions[0]).toMatchObject({ action: "allow", note: "等待超时，自动放行" });
+  });
+
+  it("auto-allows every pending call when interception is stopped or the hook is uninstalled", () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000 });
+    wx.request({ url: "https://api.test/one", method: "GET" });
+    wx.request({ url: "https://api.test/two", method: "GET" });
+    expect(audit.interceptDrain().pending).toHaveLength(2);
+
+    audit.setIntercept({ enabled: false });
+    expect(calls).toHaveLength(2);
+    expect(audit.interceptDrain().decisions).toHaveLength(2);
+
+    audit.setIntercept({ enabled: true, timeoutMs: 5000 });
+    wx.request({ url: "https://api.test/three", method: "GET" });
+    expect(audit.interceptDrain().pending).toHaveLength(1);
+    audit.uninstall();
+    expect(calls).toHaveLength(3);
+  });
+
+  it("rejects resolving an unknown id", () => {
+    const { audit } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000 });
+    expect(audit.interceptResolve("missing", "allow")).toMatchObject({ ok: false });
+  });
+});
+
+describe("hooks/wxapi.js response interception", () => {
+  it("holds a successful response until allowed, then delivers the original", () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+
+    const success = vi.fn();
+    wx.request({ url: "https://api.test/response", method: "GET", success });
+
+    // The request itself went out; the response callback is held.
+    expect(calls).toHaveLength(1);
+    expect(success).not.toHaveBeenCalled();
+    const pending = audit.interceptDrain().pending;
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ phase: "response", isFail: false });
+    expect(pending[0].response).toMatchObject({ statusCode: 200, data: "ok" });
+
+    expect(audit.interceptResolve(pending[0].id, "allow")).toMatchObject({ ok: true });
+    expect(success).toHaveBeenCalledWith({ statusCode: 200, data: "ok" });
+
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({ status: "success", data: { interceptedResponse: "allow" } });
+    expect(page.updates[0].update).toMatchObject({ status: "success" });
+  });
+
+  it("delivers a modified status, header and data to the caller and the record", () => {
+    const { audit, wx } = harness();    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+
+    const success = vi.fn();
+    wx.request({ url: "https://api.test/modify", method: "GET", success });
+    const id = audit.interceptDrain().pending[0].id;
+
+    expect(audit.interceptResolve(id, "modify", {
+      status: 201,
+      header: { "X-Rewritten": "1" },
+      data: { changed: true },
+    })).toMatchObject({ ok: true });
+
+    expect(success).toHaveBeenCalledWith({ statusCode: 201, header: { "X-Rewritten": "1" }, data: { changed: true } });
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({ status: "success", data: { interceptedResponse: "modify" } });
+    expect(page.updates[0].update.result).toMatchObject({ statusCode: 201, data: { changed: true } });
+  });
+
+  it("blocks a response without delivering success and reports a failure", () => {
+    const { audit, wx } = harness();    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+
+    const success = vi.fn();
+    const fail = vi.fn();
+    wx.request({ url: "https://api.test/block-response", method: "GET", success, fail });
+    const id = audit.interceptDrain().pending[0].id;
+
+    expect(audit.interceptResolve(id, "block")).toMatchObject({ ok: true, action: "block" });
+    expect(success).not.toHaveBeenCalled();
+    expect(fail).toHaveBeenCalledWith({ errMsg: "request:fail response blocked by WxTap" });
+
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({ status: "fail", error: "request:fail response blocked by WxTap" });
+  });
+
+  it("holds a failing response and allows it through unchanged", () => {
+    const { audit, wx } = harness();    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 5000, requests: false, responses: true });
+
+    const fail = vi.fn();
+    wx.request({ url: "https://api.test/fail-response", method: "GET", fail, __fail: true });
+    const pending = audit.interceptDrain().pending;
+    expect(pending[0]).toMatchObject({ phase: "response", isFail: true });
+    expect(pending[0].response).toMatchObject({ errMsg: "request:fail timeout" });
+
+    audit.interceptResolve(pending[0].id, "allow");
+    expect(fail).toHaveBeenCalledWith({ errMsg: "request:fail timeout" });
+
+    const page = audit.drain(0, 10);
+    expect(page.records[0].record).toMatchObject({ status: "fail", error: "request:fail timeout" });
+  });
+
+  it("auto-allows a held response after the timeout", async () => {
+    const { audit, wx } = harness();    audit.install();
+    audit.setIntercept({ enabled: true, timeoutMs: 500, requests: false, responses: true });
+
+    const success = vi.fn();
+    wx.request({ url: "https://api.test/slow-response", method: "GET", success });
+    expect(success).not.toHaveBeenCalled();
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    expect(success).toHaveBeenCalled();
+    const snapshot = audit.interceptDrain();
+    expect(snapshot.pending).toHaveLength(0);
+    expect(snapshot.decisions[0]).toMatchObject({ phase: "response", note: "等待超时，自动放行" });
   });
 });

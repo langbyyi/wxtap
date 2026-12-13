@@ -27,6 +27,7 @@ import DensityToggle from '../components/DensityToggle.vue';
 import PageHeader from '../components/PageHeader.vue';
 import SplitPane from '../components/SplitPane.vue';
 import StateToggle from '../components/StateToggle.vue';
+import RequestInterceptPanel from '../components/wxapi/RequestInterceptPanel.vue';
 import { createBatchQueue } from '../utils/batch';
 import { useDensity } from '../utils/density';
 import { boundedPrettyJson, messageOf, prettyJson } from '../utils/format';
@@ -613,6 +614,8 @@ onBeforeUnmount(() => {
           <button data-testid="clear-wxapi" class="danger" type="button" @click="clear">清空</button>
         </div>
       </header>
+
+      <RequestInterceptPanel :capture-running="running" />
 
       <header class="panel-header">
         <div class="chip-row" role="group" aria-label="按类型筛选">

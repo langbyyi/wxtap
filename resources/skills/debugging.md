@@ -50,7 +50,17 @@
 
 H5 / web-view 目标的一次性验证用 `targets_probe {clientId, targetId}`：创建失败的原因（上下文未就绪、不是可调试网页等）只有这里可见——`miniapp_*` 工具的回包不带 H5 通道的失败文案。
 
-## 6. 调试循环模板
+## 6. 请求 / 响应拦截（改写 / 阻断）
+
+`intercept_start {timeoutMs?, requests?, responses?}` — 仅在 wxapi 捕获已开启时可用；`requests` 默认 true，`responses=true` 时还会持有成功/失败回调。决策前请求不发送、响应不交付；默认 8000 ms 后自动放行。
+
+`intercept_pending` — 读取快照：enabled/requests/responses/timeoutMs、pending（phase=request|response、url/method/header/data、response、ageMs）与最近决策。
+
+`intercept_resolve {id, action, url?, method?, header?, data?, status?, errMsg?}` — `allow` 原样放行/交付；`modify` 请求改写 URL/Method/Header/Data，响应改写 Status/Header/Data（失败响应改写 errMsg）；`block` 请求不发送（fail 收到 `request:fail blocked by WxTap`），响应改为 `request:fail response blocked by WxTap`。流量记录更新为实际交付内容并标记 `intercepted` / `interceptedResponse`。
+
+`intercept_stop` — 停止拦截并自动放行所有 pending；页面重建或钩子卸载同样会放行，不会把小程序请求挂死。
+
+## 7. 调试循环模板
 
 ```
 观测（console / storage / 页面栈） → 形成假设

@@ -60,6 +60,7 @@ export type BackendEventName =
   | 'traffic:available'
   | 'vconsole_result'
   | 'wxapi_capture'
+  | 'wxapi_intercept'
   | 'wxapi_update';
 
 export interface BackendBridge {
@@ -174,6 +175,10 @@ const supportedMethods = new Set([
   'update.syncSkills',
   'update.syncWMPF',
   'wxapi.clear',
+  'wxapi.interceptResolve',
+  'wxapi.interceptStart',
+  'wxapi.interceptState',
+  'wxapi.interceptStop',
   'wxapi.poll',
   'wxapi.replay',
   'wxapi.start',
@@ -202,6 +207,7 @@ const supportedEvents = new Set<BackendEventName>([
   'traffic:available',
   'vconsole_result',
   'wxapi_capture',
+  'wxapi_intercept',
   'wxapi_update',
 ]);
 
@@ -495,6 +501,13 @@ async function browserMock<T>(method: string, params?: Record<string, unknown>):
 
   // 浏览器预览没有引擎：捕获统计按「已运行」返回，否则页面会把开启捕获判成失败。
   if (method === 'wxapi.stats') return { running: true, pending: 0, dropped: 0, ack: 0, updateAck: 0 } as T;
+  if (method === 'wxapi.interceptState') return { enabled: false, timeoutMs: 8000, polling: false, pending: [], history: [] } as T;
+  if (method === 'wxapi.interceptStart') return { enabled: true, timeoutMs: 8000, polling: true, pending: [], history: [] } as T;
+  if (method === 'wxapi.interceptStop') return { enabled: false, timeoutMs: 8000, polling: false, pending: [], history: [] } as T;
+  if (method === 'wxapi.interceptResolve') {
+    const args = (params ?? {}) as { id?: string; action?: string };
+    return { ok: true, id: args.id, action: args.action } as T;
+  }
   if (method === 'cloud.stats') return { running: true, pending: 0, dropped: 0, ack: 0, updateAck: 0 } as T;
   if (method === 'cloudapi.status') return { running: false, port: 27182 } as T;
 

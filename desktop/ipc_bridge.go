@@ -274,6 +274,7 @@ func (a *App) setupIPC() {
 	// 审计面（assets.* / traffic.curl、replay、exportHar）：在 handler
 	// 注册前装配，注册即引用（见 ipc_audit.go）。
 	a.audit = a.newAuditService()
+	a.intercept = ipc.NewInterceptService(interceptCore{app: a}, a.emit)
 	a.registerIPCHandlers()
 	a.startStatusPoller()
 	a.startConsoleCollector()
@@ -612,6 +613,7 @@ func (a *App) registerIPCHandlers() {
 	a.registerExploitHandlers(r)
 	a.registerTrafficHandlers(r)
 	a.registerAuditHandlers(r)
+	a.registerInterceptHandlers(r)
 
 	// AK 管理：显式凭据验活，不涉及批量枚举或业务操作。
 	r.Register("ak.verify", ipc.VerifyAK)

@@ -204,3 +204,12 @@ CDP 行为依据官方 [Debugger 协议定义](https://github.com/ChromeDevTools
 - GUI：资产面板新增「导入结果」，壳层弹文件选择（`*.json;*.jsonl;*.txt`），完成后显示各去向计数并刷新清单；清单属于别的 appid 时明确拒绝，避免串档。
 - MCP：新增 `asset_import {path, appid?}`，只接受本机路径并转发同一 IPC 实现；参数白名单只放行 path/appid。
 - 验证：Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，44 个文件 / 558 项用例全过，生产构建通过。Core 未改动。未执行真实微信 E2E，未重新生成安装包。
+
+## 13. 第七批实现：wx.request 请求 / 响应拦截
+
+- 页面侧 `core/hooks/wxapi.js` 新增请求与响应两个阶段的 hold / edit / block：`requests`（默认开）在决策前不发送请求；`responses` 持有成功/失败/complete 回调，决策前不交付。允许原样放行；请求改写 URL/Method/Header/Data，响应改写 Status/Header/Data（失败响应改写 errMsg）；阻断请求走 fail(`request:fail blocked by WxTap`)，阻断响应走 fail(`request:fail response blocked by WxTap`)。记录更新为实际发送/交付的内容并带 `intercepted` / `interceptedResponse` 标记。
+- 超时：默认 8000 ms，范围 500–60000；超时自动放行并在决策里写原因。队列上限 50，满时最旧的自动放行。停止拦截、卸载钩子或页面重建都会放行所有 pending，避免把小程序请求挂死。
+- Go 侧 `internal/api/ipc/intercept.go` 维护 enabled/requests/responses/timeout/pending/history 快照，300 ms 轮询页面 `interceptDrain`；检测到页面 enabled 丢失时按相同阶段配置重新 arm（realm 重建后恢复）。`resolve` 按 pending 的 phase 校验：请求改写校验 URL/Method，响应改写校验 status 100–599 / header 对象 / errMsg，未知 id 与空改写拒绝。
+- IPC：`wxapi.interceptStart/Stop/State/Resolve`，状态变化发 `wxapi_intercept` 事件；GUI 在 WxAPI 页新增拦截面板（请求/响应开关、超时、待处理列表、请求 URL/Method 与响应 Status/errMsg、Header/Data 编辑、放行/改写/阻断、最近决策）。
+- MCP：`intercept_start/stop/pending/resolve` 直通同一 IPC；`intercept_pending` 只读，`start/stop` 标为可重复。工具描述声明请求/响应阶段、超时与自动放行语义。
+- 验证：Core 27 个文件 / 431 项测试通过（含 5 条响应拦截用例与超时用例），`npm run lint`、`tsc` 与 bundle RPC 校验通过；Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，45 个文件 / 564 项用例全过，生产构建通过。未执行真实微信 E2E，未重新生成安装包。

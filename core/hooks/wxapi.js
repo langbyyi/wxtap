@@ -7,6 +7,9 @@
  * Exposed API (invoked through CDP Runtime.evaluate):
  *   window.wxApiAudit.install()                       -> {ok, hookedCount, installed, frames}
  *   window.wxApiAudit.uninstall()                     -> {ok}
+ *   window.wxApiAudit.setIntercept({enabled, timeoutMs}) -> {ok, enabled, timeoutMs, pending}
+ *   window.wxApiAudit.interceptDrain()                -> {available, enabled, pending, decisions}
+ *   window.wxApiAudit.interceptResolve(id, action, patch) -> {ok, id, action}
  *   window.wxApiAudit.drain(afterSeq, limit, afterUpdateSeq, updateLimit)
  *                                                     -> {records:[{seq,record}], updates:[{seq,update}],
  *                                                         nextSeq, nextUpdateSeq, hasMore,
@@ -58,8 +61,21 @@
     bridgeTarget: null,
     active: false,
     replaySeq: 0,
-    replayingCount: 0
+    replayingCount: 0,
+    // Request interception (wx.request only): pending holds calls whose
+    // original function has not been invoked yet; decisions is a bounded
+    // outbox the shell drains to show auto-timeout / disable outcomes.
+    interceptEnabled: false,
+    interceptRequests: true,
+    interceptResponses: false,
+    interceptTimeoutMs: 8000,
+    interceptSeq: 0,
+    interceptPending: [],
+    interceptDecisions: []
   };
+
+  var INTERCEPT_MAX_PENDING = 50;
+  var INTERCEPT_MAX_DECISIONS = 100;
 
   var TASK_APIS = {
     request: 1,
@@ -264,6 +280,266 @@
     { name: 'getClipboardData',      type: 'wx.clipboard' }
   ];
 
+  // ---- Request interception (wx.request hold / edit / block) ----
+  // The page keeps the call until the shell answers. Every pending call has a
+  // timeout so a disconnected shell can never hang the miniapp: on timeout the
+  // request is allowed through and the decision is reported with a note.
+  function interceptRequestView(entry) {
+    var header;
+    var data;
+    try { header = safeClone(entry.header || {}); } catch (e) { header = {}; }
+    try { data = safeClone(entry.data); } catch (e) { data = String(entry.data); }
+    var view = {
+      id: entry.id,
+      seq: entry.seq,
+      appId: entry.appId,
+      api: entry.api,
+      phase: entry.phase || 'request',
+      isFail: !!entry.isFail,
+      url: entry.url,
+      method: entry.method,
+      header: header,
+      data: data,
+      ts: entry.ts,
+      ageMs: Math.max(0, Date.now() - entry.ts)
+    };
+    if (entry.phase === 'response') {
+      try { view.response = safeClone(entry.response || {}); } catch (e) { view.response = {}; }
+    }
+    return view;
+  }
+
+  function pushInterceptDecision(decision) {
+    hookState.interceptDecisions.push(decision);
+    while (hookState.interceptDecisions.length > INTERCEPT_MAX_DECISIONS) {
+      hookState.interceptDecisions.shift();
+    }
+  }
+
+  function resolveIntercept(id, action, overrides, note) {
+    if (action !== 'allow' && action !== 'modify' && action !== 'block' && action !== 'timeout') {
+      return { ok: false, error: '未知操作: ' + action };
+    }
+    var entry = null;
+    for (var i = 0; i < hookState.interceptPending.length; i++) {
+      if (hookState.interceptPending[i].id === id) {
+        entry = hookState.interceptPending[i];
+        hookState.interceptPending.splice(i, 1);
+        break;
+      }
+    }
+    if (!entry) return { ok: false, error: '拦截请求不存在或已处理' };
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.resolved = true;
+
+    if (entry.phase === 'response') {
+      var finalAction = action;
+      var responseOverrides = null;
+      try {
+        if (action === 'block') {
+          entry.block(entry, note || 'request:fail response blocked by WxTap');
+        } else {
+          if (action === 'timeout') finalAction = 'timeout';
+          if (action === 'modify' && overrides && typeof overrides === 'object') responseOverrides = overrides;
+          entry.deliver(entry, finalAction, responseOverrides);
+        }
+      } catch (e) {
+        var responseError = e && e.message ? e.message : String(e);
+        settleBySeq(entry.seq, 'fail', undefined, responseError);
+        finalAction = 'block';
+      }
+      pushInterceptDecision({
+        id: entry.id,
+        seq: entry.seq,
+        phase: 'response',
+        action: finalAction,
+        note: note || '',
+        at: Date.now(),
+        url: entry.url,
+        method: entry.method
+      });
+      return { ok: true, id: entry.id, action: finalAction };
+    }
+
+    var effective = null;
+    var appliedAction = action;
+    if (action === 'block') {
+      var blockMessage = note || 'request:fail blocked by WxTap';
+      var blockEntry = findEntry(entry.seq);
+      if (blockEntry) blockEntry.record.data.intercepted = 'block';
+      settleBySeq(entry.seq, 'fail', undefined, blockMessage);
+      try { if (entry.origFail) entry.origFail({ errMsg: blockMessage }); } catch (e) {}
+      try { if (entry.origComplete) entry.origComplete({ errMsg: blockMessage }); } catch (e) {}
+    } else {
+      if (action === 'modify' && overrides && typeof overrides === 'object') {
+        effective = overrides;
+      } else {
+        appliedAction = action === 'timeout' ? 'timeout' : 'allow';
+      }
+      try {
+        entry.dispatch(effective, appliedAction);
+      } catch (e) {
+        var message = e && e.message ? e.message : String(e);
+        settleBySeq(entry.seq, 'fail', undefined, message);
+        try { if (entry.origFail) entry.origFail({ errMsg: message }); } catch (e2) {}
+      }
+    }
+
+    pushInterceptDecision({
+      id: entry.id,
+      seq: entry.seq,
+      phase: 'request',
+      action: action,
+      note: note || '',
+      at: Date.now(),
+      url: effective && effective.url ? effective.url : entry.url,
+      method: effective && effective.method ? effective.method : entry.method
+    });
+    return { ok: true, id: entry.id, action: action };
+  }
+
+  function resolveAllPending(action, note) {
+    var ids = [];
+    for (var i = 0; i < hookState.interceptPending.length; i++) {
+      ids.push(hookState.interceptPending[i].id);
+    }
+    for (var j = 0; j < ids.length; j++) {
+      resolveIntercept(ids[j], action, null, note);
+    }
+  }
+
+  function holdIntercept(meta, dispatch) {
+    var id = 'i' + (++hookState.interceptSeq);
+    while (hookState.interceptPending.length >= INTERCEPT_MAX_PENDING) {
+      resolveIntercept(hookState.interceptPending[0].id, 'allow', null, '拦截队列已满，自动放行');
+    }
+    var entry = {
+      id: id,
+      seq: meta.seq,
+      appId: meta.appId,
+      api: meta.api,
+      phase: 'request',
+      isFail: false,
+      url: meta.url,
+      method: meta.method,
+      header: meta.header,
+      data: meta.data,
+      ts: Date.now(),
+      dispatch: dispatch,
+      origFail: meta.options && typeof meta.options.fail === 'function' ? meta.options.fail : null,
+      origComplete: meta.options && typeof meta.options.complete === 'function' ? meta.options.complete : null,
+      resolved: false,
+      timer: null
+    };
+    entry.timer = setTimeout(function() {
+      resolveIntercept(id, 'allow', null, '等待超时，自动放行');
+    }, hookState.interceptTimeoutMs);
+    hookState.interceptPending.push(entry);
+    // A held wx.request still looks like a RequestTask to page code that calls
+    // abort(); the other task hooks are no-ops because no request exists yet.
+    return {
+      abort: function() { resolveIntercept(id, 'block', null, 'request:fail abort by WxTap'); },
+      onHeadersReceived: function() {},
+      offHeadersReceived: function() {}
+    };
+  }
+
+  // A held response keeps the caller's success/fail/complete callbacks until
+  // the shell decides. deliver/block are closures built by the wrapper; they
+  // settle the traffic record and invoke the captured callbacks.
+  function holdResponse(meta) {
+    var id = 'i' + (++hookState.interceptSeq);
+    while (hookState.interceptPending.length >= INTERCEPT_MAX_PENDING) {
+      resolveIntercept(hookState.interceptPending[0].id, 'allow', null, '拦截队列已满，自动放行');
+    }
+    var entry = {
+      id: id,
+      seq: meta.seq,
+      appId: meta.appId,
+      api: meta.api,
+      phase: 'response',
+      kind: meta.kind,
+      isFail: !!meta.isFail,
+      response: meta.response,
+      url: meta.url,
+      method: meta.method,
+      ts: Date.now(),
+      deliver: meta.deliver,
+      block: meta.block,
+      resolved: false,
+      timer: null
+    };
+    entry.timer = setTimeout(function() {
+      resolveIntercept(id, 'allow', null, '等待超时，自动放行');
+    }, hookState.interceptTimeoutMs);
+    hookState.interceptPending.push(entry);
+    return entry;
+  }
+
+  function mergeResponse(original, overrides, isFail) {
+    var out = shallowCopy(original || {});
+    if (!overrides || typeof overrides !== 'object') return out;
+    if (isFail) {
+      if (typeof overrides.errMsg === 'string') out.errMsg = overrides.errMsg;
+      return out;
+    }
+    var status = overrides.status !== undefined ? overrides.status : overrides.statusCode;
+    if (status !== undefined) out.statusCode = status;
+    if (overrides.header && typeof overrides.header === 'object') out.header = overrides.header;
+    if (Object.prototype.hasOwnProperty.call(overrides, 'data')) out.data = overrides.data;
+    return out;
+  }
+
+  function setIntercept(options) {
+    if (options && typeof options === 'object') {
+      if (typeof options.timeoutMs === 'number' && options.timeoutMs >= 500) {
+        hookState.interceptTimeoutMs = Math.min(60000, Math.round(options.timeoutMs));
+      }
+      if (typeof options.responses === 'boolean') {
+        hookState.interceptResponses = options.responses;
+      }
+      if (typeof options.requests === 'boolean') {
+        hookState.interceptRequests = options.requests;
+      }
+      if (typeof options.enabled === 'boolean') {
+        var wasEnabled = hookState.interceptEnabled;
+        hookState.interceptEnabled = options.enabled;
+        if (!options.enabled) hookState.interceptResponses = false;
+        if (!options.enabled && wasEnabled) {
+          resolveAllPending('allow', '拦截已停止，自动放行');
+        }
+      }
+    }
+    return {
+      ok: true,
+      enabled: hookState.interceptEnabled,
+      requests: hookState.interceptRequests,
+      responses: hookState.interceptResponses,
+      timeoutMs: hookState.interceptTimeoutMs,
+      pending: hookState.interceptPending.length
+    };
+  }
+
+  function interceptDrain() {
+    var pending = [];
+    for (var i = 0; i < hookState.interceptPending.length; i++) {
+      pending.push(interceptRequestView(hookState.interceptPending[i]));
+    }
+    var decisions = hookState.interceptDecisions.splice(0, hookState.interceptDecisions.length);
+    return {
+      available: true,
+      enabled: hookState.interceptEnabled,
+      requests: hookState.interceptRequests,
+      responses: hookState.interceptResponses,
+      timeoutMs: hookState.interceptTimeoutMs,
+      pending: pending,
+      decisions: decisions
+    };
+  }
+
   function install() {
     var frames = findAllFrames();
     // No frame with wx at all: there is genuinely nothing to hook, and no
@@ -323,6 +599,7 @@
             var options = rawOptions || {};
             var callData = {};
             var callName = api.name;
+            var wrapperArgs = arguments;
 
             if (api.name === 'request') {
               callName = (options.method || 'GET') + ' ' + (options.url || '');
@@ -342,52 +619,178 @@
             }
 
             var seq = record(api.type, callName, frameAppId, callData, null, 'pending');
-            var origSuccess = typeof options.success === 'function' ? options.success : null;
-            var origFail = typeof options.fail === 'function' ? options.fail : null;
-            var origComplete = typeof options.complete === 'function' ? options.complete : null;
-            var hasCb = !!(origSuccess || origFail || origComplete);
+            var extraArgs = Array.prototype.slice.call(wrapperArgs, 1);
 
-            // Task-returning APIs (request/uploadFile/downloadFile/connectSocket)
-            // never return a Promise, so always wrap callbacks on a shallow copy
-            // to guarantee settlement even when the caller omitted fail or only
-            // passed complete. For Promise-capable APIs without callbacks, pass
-            // rawOptions untouched so WeChat returns a Promise.
-            var passArg = rawOptions;
-            if (hasCb || TASK_APIS[api.name]) {
-              var callOpts = shallowCopy(options);
-              callOpts.success = function(res) {
-                settleBySeq(seq, 'success', safeClone(res), undefined);
-                if (origSuccess) origSuccess.call(this, res);
-              };
-              callOpts.fail = function(err) {
-                settleBySeq(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
-                if (origFail) origFail.call(this, err);
-              };
-              if (origComplete || !origSuccess || !origFail) {
-                callOpts.complete = function(res) {
-                  var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
-                  if (/:fail/i.test(errMsg)) {
-                    settleIfPending(seq, 'fail', undefined, errMsg);
-                  } else {
-                    settleIfPending(seq, 'success', safeClone(res), undefined);
-                  }
-                  if (origComplete) origComplete.call(this, res);
-                };
+            // dispatch performs the actual call. Interception only defers this
+            // function; allow/block/modify all end here so the capture,
+            // callbacks and promise handling stay in one place.
+            var dispatch = function(overrides, interceptAction) {
+              var effective = options;
+              if (overrides && typeof overrides === 'object') {
+                effective = shallowCopy(options);
+                if (typeof overrides.url === 'string' && overrides.url) effective.url = overrides.url;
+                if (typeof overrides.method === 'string' && overrides.method) effective.method = overrides.method;
+                if (overrides.header && typeof overrides.header === 'object') effective.header = overrides.header;
+                if (Object.prototype.hasOwnProperty.call(overrides, 'data')) effective.data = overrides.data;
+                var recordEntry = findEntry(seq);
+                if (recordEntry) {
+                  recordEntry.record.name = (effective.method || 'GET') + ' ' + (effective.url || '');
+                  recordEntry.record.data = {
+                    url: effective.url,
+                    method: effective.method || 'GET',
+                    data: safeClone(effective.data || {}),
+                    header: safeClone(effective.header || {})
+                  };
+                }
               }
-              passArg = callOpts;
-            }
+              if (interceptAction) {
+                var viewEntry = findEntry(seq);
+                if (viewEntry) {
+                  viewEntry.record.data.intercepted = interceptAction;
+                  if (interceptAction === 'modify') {
+                    viewEntry.record.data.original = { url: options.url, method: options.method || 'GET' };
+                  }
+                }
+              }
 
-            var ret = (hasCb || TASK_APIS[api.name])
-              ? orig.apply(frameWx, [passArg].concat(Array.prototype.slice.call(arguments, 1)))
-              : orig.apply(frameWx, arguments);
-            if (ret && typeof ret.then === 'function') {
-              ret.then(function(res) {
-                settleIfPending(seq, 'success', safeClone(res), undefined);
-              })['catch'](function(err) {
-                settleIfPending(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
-              });
+              var origSuccess = typeof effective.success === 'function' ? effective.success : null;
+              var origFail = typeof effective.fail === 'function' ? effective.fail : null;
+              var origComplete = typeof effective.complete === 'function' ? effective.complete : null;
+              var hasCb = !!(origSuccess || origFail || origComplete);
+              var callbackThis = this;
+              var responseHold = null;
+              var responseDone = false;
+              var interceptResponses = api.name === 'request' && hookState.interceptEnabled && hookState.interceptResponses && hookState.replayingCount === 0;
+
+              var markResponse = function(action) {
+                var recordEntry = findEntry(seq);
+                if (recordEntry) recordEntry.record.data.interceptedResponse = action;
+              };
+              // deliverHeldResponse/blockHeldResponse are the only paths that
+              // settle a held response: they update the traffic record, invoke
+              // the captured callbacks and suppress the later complete frame.
+              var deliverHeldResponse = function(entry, action, overrides) {
+                responseDone = true;
+                responseHold = null;
+                var response = entry.response || {};
+                var failed = entry.isFail || (entry.kind === 'complete' && /:fail/i.test(response.errMsg || ''));
+                if (failed) {
+                  var err = response;
+                  if (overrides && typeof overrides.errMsg === 'string') {
+                    err = shallowCopy(response);
+                    err.errMsg = overrides.errMsg;
+                  }
+                  markResponse(action);
+                  settleBySeq(seq, 'fail', undefined, err && err.errMsg ? err.errMsg : 'request:fail');
+                  if (origFail) origFail.call(callbackThis, err);
+                  if (origComplete) origComplete.call(callbackThis, err);
+                  return;
+                }
+                var out = overrides ? mergeResponse(response, overrides, false) : response;
+                markResponse(action);
+                settleBySeq(seq, 'success', safeClone(out));
+                if (entry.kind === 'success' && origSuccess) origSuccess.call(callbackThis, out);
+                if (origComplete) origComplete.call(callbackThis, out);
+              };
+              var blockHeldResponse = function(entry, message) {
+                responseDone = true;
+                responseHold = null;
+                markResponse('block');
+                settleBySeq(entry.seq, 'fail', undefined, message);
+                var err = { errMsg: message };
+                if (origFail) origFail.call(callbackThis, err);
+                if (origComplete) origComplete.call(callbackThis, err);
+              };
+
+              // Task-returning APIs (request/uploadFile/downloadFile/connectSocket)
+              // never return a Promise, so always wrap callbacks on a shallow copy
+              // to guarantee settlement even when the caller omitted fail or only
+              // passed complete. For Promise-capable APIs without callbacks, pass
+              // rawOptions untouched so WeChat returns a Promise.
+              var passArg = overrides && typeof overrides === 'object' ? shallowCopy(effective) : effective;
+              if (hasCb || TASK_APIS[api.name]) {
+                var callOpts = overrides && typeof overrides === 'object' ? shallowCopy(effective) : shallowCopy(options);
+                callOpts.success = function(res) {
+                  if (responseDone || responseHold) return;
+                  if (interceptResponses) {
+                    responseHold = holdResponse({
+                      seq: seq, appId: frameAppId, api: api.name,
+                      url: effective.url || '', method: effective.method || 'GET',
+                      response: res, kind: 'success', isFail: false,
+                      deliver: deliverHeldResponse, block: blockHeldResponse
+                    });
+                    return;
+                  }
+                  responseDone = true;
+                  settleBySeq(seq, 'success', safeClone(res), undefined);
+                  if (origSuccess) origSuccess.call(this, res);
+                };
+                callOpts.fail = function(err) {
+                  if (responseDone || responseHold) return;
+                  if (interceptResponses) {
+                    responseHold = holdResponse({
+                      seq: seq, appId: frameAppId, api: api.name,
+                      url: effective.url || '', method: effective.method || 'GET',
+                      response: err, kind: 'fail', isFail: true,
+                      deliver: deliverHeldResponse, block: blockHeldResponse
+                    });
+                    return;
+                  }
+                  responseDone = true;
+                  settleBySeq(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
+                  if (origFail) origFail.call(this, err);
+                };
+                if (origComplete || !origSuccess || !origFail) {
+                  callOpts.complete = function(res) {
+                    if (responseDone || responseHold) return;
+                    if (interceptResponses) {
+                      responseHold = holdResponse({
+                        seq: seq, appId: frameAppId, api: api.name,
+                        url: effective.url || '', method: effective.method || 'GET',
+                        response: res, kind: 'complete', isFail: /:fail/i.test(res && res.errMsg || ''),
+                        deliver: deliverHeldResponse, block: blockHeldResponse
+                      });
+                      return;
+                    }
+                    responseDone = true;
+                    var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
+                    if (/:fail/i.test(errMsg)) {
+                      settleIfPending(seq, 'fail', undefined, errMsg);
+                    } else {
+                      settleIfPending(seq, 'success', safeClone(res), undefined);
+                    }
+                    if (origComplete) origComplete.call(this, res);
+                  };
+                }
+                passArg = callOpts;
+              }
+
+              var ret = (!overrides && !(hasCb || TASK_APIS[api.name]))
+                ? orig.apply(frameWx, wrapperArgs)
+                : orig.apply(frameWx, [passArg].concat(extraArgs));
+              if (ret && typeof ret.then === 'function') {
+                ret.then(function(res) {
+                  settleIfPending(seq, 'success', safeClone(res), undefined);
+                })['catch'](function(err) {
+                  settleIfPending(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
+                });
+              }
+              return ret;
+            };
+
+            if (api.name === 'request' && hookState.interceptEnabled && hookState.interceptRequests && hookState.replayingCount === 0) {
+              return holdIntercept({
+                seq: seq,
+                appId: frameAppId,
+                api: api.name,
+                url: options.url || '',
+                method: options.method || 'GET',
+                header: safeClone(options.header || {}),
+                data: safeClone(options.data || {}),
+                options: options
+              }, dispatch);
             }
-            return ret;
+            return dispatch(null);
           };
           fe.wrappers[api.name] = wrapped;
           frameWx[api.name] = wrapped;
@@ -448,6 +851,10 @@
 
   function uninstall() {
     hookState.active = false;
+    // Pending calls were never started; uninstall must release them or the
+    // miniapp's request callbacks would never fire.
+    hookState.interceptEnabled = false;
+    resolveAllPending('allow', '钩子已卸载，自动放行');
     if (hookState.autoScanTimer) {
       clearInterval(hookState.autoScanTimer);
       hookState.autoScanTimer = null;
@@ -620,6 +1027,9 @@
   window.wxApiAudit = {
     install: install,
     uninstall: uninstall,
+    setIntercept: setIntercept,
+    interceptDrain: interceptDrain,
+    interceptResolve: resolveIntercept,
     drain: function(afterSeq, limit, afterUpdateSeq, updateLimit) {
       var records = drainRecords(afterSeq, limit);
       var updates = drainUpdates(
