@@ -581,6 +581,42 @@ describe('ExtractView', () => {
   });
 
 
+  // 导出的是整份扫描结果（不是当前筛选表格）：格式、脱敏与覆盖信息一起交给后端。
+  it('exports the whole scan result with the chosen format and redaction', async () => {
+    let scanDone: ((payload: unknown) => void) | undefined;
+    on.mockImplementation((event: string, listener: (payload: unknown) => void) => { if (event === 'extract_scan_done') scanDone = listener; return vi.fn(); });
+    call.mockImplementation((method: string) => {
+      if (method === 'config.load') return Promise.resolve({ extract_packages_dir: 'C:/packages' });
+      if (method === 'extract.packages') return Promise.resolve({ packages: [{ appid: 'wx1', name: 'Demo', path: 'C:/packages/wx1/app.wxapkg', decompiled: true }] });
+      if (method === 'extract.exportFindings') return Promise.resolve({ ok: true, path: 'C:/out/wx1_findings.sarif', findings: 1, redacted: true });
+      return Promise.resolve({ ok: true });
+    });
+    const wrapper = mount(ExtractView);
+    await flushPromises();
+
+    scanDone?.({
+      appid: 'wx1',
+      output_dir: 'C:/out/wx1',
+      findings: [{ id: 'a1', category: 'secret', title: '密钥', severity: 'high', confidence: 'high', value: 'raw-1', masked: 'r...1', file: 'a.js', line: 1 }],
+      coverage: {
+        candidate_files: 2, analyzed_files: 2, ignored_files: 0, truncated_files: 0,
+        read_errors: 0, walk_errors: 0, file_limit: 2_000_000, analyzed_bytes: 100, total_bytes: 100,
+      },
+    });
+    await wrapper.vm.$nextTick();
+
+    await wrapper.get('[data-testid="findings-export-format"]').setValue('sarif');
+    await wrapper.get('[data-testid="findings-export-redact"]').setValue(true);
+    await wrapper.get('[data-testid="findings-export"]').trigger('click');
+    await flushPromises();
+
+    const exportCall = call.mock.calls.find(([method]) => method === 'extract.exportFindings');
+    expect(exportCall?.[1]).toMatchObject({ appid: 'wx1', name: 'Demo', format: 'sarif', redact: true });
+    expect(exportCall?.[1].findings).toHaveLength(1);
+    expect(exportCall?.[1].coverage.candidate_files).toBe(2);
+  });
+
+
   // 命中上千条时 50/页要翻几十页：每页大小可调；换大小必须回第一页，否则当前页会越界
   // 渲染成一张空表，看着像「没有命中」。
   it('changes the findings page size and returns to the first page', async () => {

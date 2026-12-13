@@ -434,6 +434,40 @@ async function copyResults() {
   await copyText(prettyJson(visibleFindings.value), '当前筛选结果');
 }
 
+// 导出的是本次扫描的全量结果（不是当前筛选）：报告要能独立说明扫描范围。
+const exportingFindings = ref(false);
+type FindingsExportResult = { ok: boolean; path?: string; reason?: string; findings?: number; redacted?: boolean };
+async function exportFindings(format: 'json' | 'sarif', redact: boolean) {
+  if (!resultApp.value) {
+    notify('没有可导出的扫描结果', 'error');
+    return;
+  }
+  if (exportingFindings.value) return;
+  exportingFindings.value = true;
+  try {
+    const app = apps.value.find((item) => item.appid === resultApp.value);
+    const result = await backend.call<FindingsExportResult>('extract.exportFindings', {
+      appid: resultApp.value,
+      name: app?.name ?? '',
+      format,
+      redact,
+      findings: findings.value,
+      coverage: resultCoverage.value ?? undefined,
+    });
+    if (result?.ok && result.path) {
+      notify(`已导出 ${result.findings ?? findings.value.length} 条${result.redacted ? '（已脱敏）' : ''}：${result.path}`, 'success');
+    } else if (!result?.ok && result.reason) {
+      notify('已取消导出', 'info');
+    } else {
+      notify('导出失败：后端没有返回保存路径', 'error');
+    }
+  } catch (reason) {
+    notify(`导出失败：${messageOf(reason)}`, 'error');
+  } finally {
+    exportingFindings.value = false;
+  }
+}
+
 // 输出目录是按小程序划分的，入口放在列表每一行，不再提供页面级按钮。
 async function openAppOutput(app: App) {
   if (!app.outputDir) return;
@@ -687,6 +721,7 @@ onBeforeUnmount(() => {
           :page-size="findingsPerPage"
           :result-output-dir="resultOutputDir"
           :coverage="resultCoverage ?? undefined"
+          :exporting="exportingFindings"
           @update:finding-query="findingQuery = $event"
           @update:category-filter="categoryFilter = $event"
           @copy-results="copyResults"
@@ -694,6 +729,7 @@ onBeforeUnmount(() => {
           @view-source="viewSource"
           @set-page="setFindingPage"
           @set-page-size="setFindingPageSize"
+          @export-findings="exportFindings"
         />
       </div>
       <ExtractLogPanel :logs="logs" @copy="copyLogs" @clear="clearLogs" />

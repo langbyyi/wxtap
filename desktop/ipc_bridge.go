@@ -1518,6 +1518,62 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 		})
 		return map[string]any{"ok": true, "async": true}, nil
 	})
+	// 扫描结果由前端持有（不落盘），导出时把当前结果交回后端生成文档，
+	// 保存对话框与落盘仍由壳层负责：前端拿不到任意文件写入能力。
+	r.Register("extract.exportFindings", func(_ context.Context, params json.RawMessage) (any, error) {
+		var args struct {
+			AppID    string               `json:"appid"`
+			Name     string               `json:"name"`
+			Format   string               `json:"format"`
+			Redact   bool                 `json:"redact"`
+			Findings []extract.Finding    `json:"findings"`
+			Coverage extract.ScanCoverage `json:"coverage"`
+		}
+		if err := json.Unmarshal(params, &args); err != nil {
+			return nil, fmt.Errorf("extract.exportFindings 参数无效: %w", err)
+		}
+		if args.AppID != "" {
+			if err := ipc.ValidateAppID(args.AppID); err != nil {
+				return nil, err
+			}
+		}
+		format := strings.ToLower(strings.TrimSpace(args.Format))
+		data, err := extract.BuildFindingsExport(format, extract.FindingsExportOptions{
+			AppID:       args.AppID,
+			Name:        args.Name,
+			ToolVersion: appVersion,
+			Coverage:    args.Coverage,
+			Findings:    args.Findings,
+			Redact:      args.Redact,
+		})
+		if err != nil {
+			return nil, err
+		}
+		wctx := a.wailsContext()
+		if wctx == nil {
+			return nil, fmt.Errorf("当前环境没有可用的保存对话框")
+		}
+		savePath, err := wailsruntime.SaveFileDialog(wctx, wailsruntime.SaveDialogOptions{
+			DefaultFilename: extract.FindingsExportFilename(args.AppID, format),
+			Filters:         []wailsruntime.FileFilter{{DisplayName: strings.ToUpper(format) + " (*." + format + ")", Pattern: "*." + format}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if savePath == "" {
+			return map[string]any{"ok": false, "reason": "用户取消"}, nil
+		}
+		if !strings.HasSuffix(strings.ToLower(savePath), "."+format) {
+			savePath += "." + format
+		}
+		if err := os.WriteFile(savePath, data, 0o644); err != nil {
+			return nil, fmt.Errorf("写入 findings 文件失败: %w", err)
+		}
+		return map[string]any{
+			"ok": true, "path": savePath, "format": format,
+			"findings": len(args.Findings), "redacted": args.Redact, "bytes": len(data),
+		}, nil
+	})
 	r.Register("extract.delete", func(ctx context.Context, params json.RawMessage) (any, error) {
 		var args struct {
 			Dir   string `json:"dir"`

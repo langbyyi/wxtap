@@ -48,7 +48,7 @@ var promptBodies = map[string]string{
 3. code_projects / code_tree / code_list_dir — 取得产物目录的绝对路径与结构（code_list_dir / miniapp_read_file / miniapp_search_code 均限制在反编译产物根内）。读取反编译产物优先直接访问源码目录；MCP 读取工具用于客户端无文件系统通道的场景。
 4. miniapp_search_code {root, query, regex} 分主题检索：网络（https://、request）、云函数（callFunction）、加密（encrypt/AES/RSA）、凭据（secret/key/token）、鉴权（login/checkSession）。
 5. miniapp_read_file 读取命中文件以确认上下文；scan_dir 对整个目录执行敏感信息分析（首次调用异步受理，同参复调轮询进度或读缓存）。
-6. miniapp_scan_sensitive {appid} — 结构化 findings（异步受理/同参轮询，含 severity/confidence/file/line/masked）。该项仅提供静态线索，不验证凭据有效性。
+6. miniapp_scan_sensitive {appid} — 结构化 findings（异步受理/同参轮询，含 severity/confidence/file/line/masked）。该项仅提供静态线索，不验证凭据有效性；需要交付报告时用 findings_export 生成 JSON/SARIF（默认脱敏，截断结果会标记 incomplete）。
 7. 对疑似有效的 AppID 与 Secret 组合以 ak_verify {mode, access_key, secret_key} 验活：凭据无效（valid:false 与 errcode）属正常结果，仅传输失败才是错误。
 8. 输出：发现清单（位置、证据、建议），静态推测与已验证结论分列标注。`,
 

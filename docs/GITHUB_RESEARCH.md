@@ -81,7 +81,7 @@ v1.0.4 已实现暂停策略、H5 目标发现、隔离的临时验证与常驻 
 
 证据：`desktop/internal/extract/findings.go` 已有 `rule_id`、文件、行列、证据、严重性、置信度和 note；当前 ID 包含行号及原始值，直接用该 ID 做跨版本基线容易受代码移动影响。
 
-建议：先增加 findings JSON / SARIF 导出，再考虑基线差异与误报标注。为跨版本比较定义单独指纹，例如规则、归一化路径、证据摘要；不要改变当前 UI 行 ID。外部分享可提供明确的脱敏导出选项，同时保留本地原文展示惯例。
+建议：先增加 findings JSON / SARIF 导出，再考虑基线差异与误报标注。为跨版本比较定义单独指纹，例如规则、归一化路径、证据摘要；不要改变当前 UI 行 ID。外部分享可提供明确的脱敏导出选项，同时保留本地原文展示惯例。实现进展见 §11。
 
 落点：`internal/extract/findings.go`、扫描结果服务与反编译结果面板。验收：中文路径、中文列号、重复命中和无命中报告均有效；源码移动不会造成大量假新增；严重性不被误当成已验证漏洞。
 
@@ -184,3 +184,14 @@ CDP 行为依据官方 [Debugger 协议定义](https://github.com/ChromeDevTools
 - MCP `scan_dir` / `miniapp_scan_sensitive` 回包透出同一份 `coverage`，工具描述同步说明“仅分析每个文件前 2 MB”。
 - `traffic.exportHar` 回包补 `requested / exported / skipped / skipped_missing / skipped_non_http / skipped_overflow`；GUI 通知说明写入条数与跳过原因，不再只报保存路径。
 - 验证：Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，44 个文件 / 554 项用例全过，生产构建通过。Core 未改动。未执行真实微信 E2E，未重新生成安装包。
+
+## 11. 第五批实现：findings 稳定指纹与 JSON/SARIF 导出
+
+- `Finding` 新增与行号/列号无关的 `fingerprint`：规则 + 归一化路径（分隔符统一、大小写折叠）+ 分类 + 证据哈希。代码移动不会把同一条 finding 变成新条目；同一值在一个文件里多次出现时共享指纹，行 ID 仍按出现位置区分。
+- 新增导出实现 `internal/extract/findings_export.go`：
+  - `json`：自描述信封（tool/format/version/tool_version/generated_at/appid/name/redacted/total_findings/incomplete/coverage/findings），可直接归档或做版本比较；
+  - `sarif`：SARIF 2.1.0，按 rule id 去重规则、severity 映射 error/warning/note、`partialFingerprints` 携带稳定指纹，coverage 与 redacted/incomplete 放在 run properties；
+  - `redact=true` 时省略 `value` 与 `snippet`，只保留 `masked` 与指纹；`total_findings` 大于实际条目数时标记 `incomplete`，不把截断报告冒充全量。
+- GUI：结果面板新增 JSON/SARIF 选择、“脱敏”开关与导出按钮；后端负责保存对话框与落盘，前端不获得任意文件写入能力。导出的是本次扫描的全量结果，不受表格筛选影响。
+- MCP：新增 `findings_export`，把 `scan_dir` / `miniapp_scan_sensitive` 已返回的 findings 渲染成文本，默认脱敏，支持 `total_findings` 标记不完整；超过 4 MB 拒绝并提示改用 GUI。
+- 验证：Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，44 个文件 / 556 项用例全过，生产构建通过。Core 未改动。未执行真实微信 E2E，未重新生成安装包。

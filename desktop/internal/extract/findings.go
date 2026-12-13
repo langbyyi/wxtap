@@ -18,19 +18,24 @@ import (
 // 大可能为真」（证据强度，逐条按上下文计算）；Title 只断言匹配到的东西的
 // 字面类别，不断言其身份——身份要靠实测验证，扫描器给不了。
 type Finding struct {
-	ID         string `json:"id"`
-	RuleID     string `json:"rule_id"`
-	Category   string `json:"category"`
-	Title      string `json:"title"`
-	Severity   string `json:"severity"`
-	Confidence string `json:"confidence"`
-	Value      string `json:"value"`
-	Masked     string `json:"masked"`
-	File       string `json:"file"`
-	Line       int    `json:"line"`
-	Column     int    `json:"column"`
-	Snippet    string `json:"snippet,omitempty"`
-	Privilege  string `json:"privilege,omitempty"`
+	ID string `json:"id"`
+	// Fingerprint is the stable identity for cross-version comparison: rule +
+	// normalized path + category + evidence hash, with no line/column, so code
+	// movement does not create a new finding. Multiple occurrences of the same
+	// value in one file share it by design.
+	Fingerprint string `json:"fingerprint"`
+	RuleID      string `json:"rule_id"`
+	Category    string `json:"category"`
+	Title       string `json:"title"`
+	Severity    string `json:"severity"`
+	Confidence  string `json:"confidence"`
+	Value       string `json:"value"`
+	Masked      string `json:"masked"`
+	File        string `json:"file"`
+	Line        int    `json:"line"`
+	Column      int    `json:"column"`
+	Snippet     string `json:"snippet,omitempty"`
+	Privilege   string `json:"privilege,omitempty"`
 	// Note carries per-occurrence context the rule could not know, e.g. why
 	// the confidence was downgraded (a match inside an encoded data stream).
 	Note string   `json:"note,omitempty"`
@@ -92,21 +97,22 @@ func FindingsFromAnalysis(analysis Analysis, content, file string) []Finding {
 				seen[dedupeKey] = true
 				confidence, note := occurrenceConfidence(meta, content, occurrence, value)
 				findings = append(findings, Finding{
-					ID:         findingID(category, file, occurrence.line, value+"\x00"+strconv.Itoa(occurrence.column)),
-					RuleID:     meta.ruleID,
-					Category:   category,
-					Title:      meta.title,
-					Severity:   meta.severity,
-					Confidence: confidence,
-					Value:      value,
-					Masked:     maskValue(value),
-					File:       file,
-					Line:       occurrence.line,
-					Column:     occurrence.column,
-					Snippet:    occurrence.snippet,
-					Privilege:  meta.privilege,
-					Note:       note,
-					Tags:       meta.tags,
+					ID:          findingID(category, file, occurrence.line, value+"\x00"+strconv.Itoa(occurrence.column)),
+					Fingerprint: findingFingerprint(meta.ruleID, category, file, value),
+					RuleID:      meta.ruleID,
+					Category:    category,
+					Title:       meta.title,
+					Severity:    meta.severity,
+					Confidence:  confidence,
+					Value:       value,
+					Masked:      maskValue(value),
+					File:        file,
+					Line:        occurrence.line,
+					Column:      occurrence.column,
+					Snippet:     occurrence.snippet,
+					Privilege:   meta.privilege,
+					Note:        note,
+					Tags:        meta.tags,
 				})
 			}
 		}
@@ -348,6 +354,17 @@ func locateFindingAt(content string, index int) (int, int, string) {
 func findingID(category, file string, line int, value string) string {
 	sum := sha256.Sum256([]byte(category + "\x00" + file + "\x00" + strconv.Itoa(line) + "\x00" + value))
 	return hex.EncodeToString(sum[:8])
+}
+
+// findingFingerprint is the stable identity used for cross-version comparison:
+// rule + normalized path + category + evidence, deliberately excluding line and
+// column so moving code does not rename the finding. Path separators are
+// normalized and the path is lowercased because Windows paths are
+// case-insensitive; the evidence itself is hashed, never stored.
+func findingFingerprint(ruleID, category, file, value string) string {
+	normalized := strings.ToLower(strings.ReplaceAll(file, `\`, "/"))
+	sum := sha256.Sum256([]byte(ruleID + "\x00" + normalized + "\x00" + category + "\x00" + value))
+	return hex.EncodeToString(sum[:16])
 }
 
 func maskValue(value string) string {

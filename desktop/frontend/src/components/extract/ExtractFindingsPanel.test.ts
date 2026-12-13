@@ -28,8 +28,7 @@ describe('ExtractFindingsPanel', () => {
 
   // 表格是唯一滚动的东西，表头粘在它的顶端；翻页控件必须在滚动区之外，否则表格
   // 滚到下面时翻页也跟着滚走（jsdom 没有布局，能守的就是这个结构）。
-  it('keeps the pagination outside the scrolling table area', () => {
-    const wrapper = mount(ExtractFindingsPanel, {
+  it('keeps the pagination outside the scrolling table area', () => {    const wrapper = mount(ExtractFindingsPanel, {
       props: {
         resultApp: 'wx1', findingQuery: '', findingCategories: [{ key: 'secret', label: '账号密码', count: 120 }],
         categoryFilter: 'all', visibleFindings: [finding], pagedFindings: [finding], findingPage: 1, findingPageCount: 3, pageOffset: 0, resultOutputDir: 'C:/out',
@@ -65,5 +64,24 @@ describe('ExtractFindingsPanel', () => {
     expect(text).toContain('1 个读取失败');
     expect(wrapper.get('[data-testid="scan-issues"]').text()).toContain('huge.js：permission denied');
     expect(wrapper.get('[data-testid="scan-coverage"]').classes()).toContain('warn');
+  });
+
+  // 导出的是整份扫描结果：格式与是否脱敏都必须由调用方明确收到，不能猜默认值。
+  it('offers JSON/SARIF export with an explicit redact switch', async () => {
+    const wrapper = mount(ExtractFindingsPanel, {
+      props: {
+        resultApp: 'wx1', findingQuery: '', findingCategories: [{ key: 'secret', label: '账号密码', count: 1 }],
+        categoryFilter: 'all', visibleFindings: [finding], pagedFindings: [finding], findingPage: 1, findingPageCount: 1,
+        resultOutputDir: 'C:/out',
+      },
+    });
+
+    await wrapper.get('[data-testid="findings-export-format"]').setValue('sarif');
+    await wrapper.get('[data-testid="findings-export-redact"]').setValue(true);
+    await wrapper.get('[data-testid="findings-export"]').trigger('click');
+    expect(wrapper.emitted('exportFindings')).toEqual([['sarif', true]]);
+
+    await wrapper.setProps({ exporting: true });
+    expect(wrapper.get('[data-testid="findings-export"]').attributes('disabled')).toBeDefined();
   });
 });

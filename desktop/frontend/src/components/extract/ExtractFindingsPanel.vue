@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { formatBytes } from '../../utils/format';
 import type { ExtractFinding, ExtractScanCoverage } from './types';
 
@@ -24,6 +24,8 @@ const props = withDefaults(defineProps<{
   resultOutputDir: string;
   // 扫描覆盖摘要：缺省表示调用方没有这份数据（例如旧的测试夹具），不渲染。
   coverage?: ExtractScanCoverage;
+  // 导出进行中：按钮禁用，避免重复弹保存对话框。
+  exporting?: boolean;
 }>(), { pageSize: 50, pageOffset: 0 });
 
 // 只列前三条：问题清单是提示，不是日志；总数由 issues_omitted 说明。
@@ -41,7 +43,17 @@ const emit = defineEmits<{
   viewSource: [finding: ExtractFinding];
   setPage: [page: number];
   setPageSize: [size: number];
+  // 导出的是本次扫描的全部结果（不是当前筛选后的表格行），格式与脱敏由用户选。
+  exportFindings: [format: 'json' | 'sarif', redact: boolean];
 }>();
+
+const exportFormat = ref<'json' | 'sarif'>('json');
+const exportRedact = ref(false);
+
+function requestExport() {
+  if (!props.resultApp || props.exporting) return;
+  emit('exportFindings', exportFormat.value, exportRedact.value);
+}
 </script>
 
 <template>
@@ -50,6 +62,14 @@ const emit = defineEmits<{
       <h2>敏感信息提取结果<span v-if="resultApp"> · {{ resultApp }}</span></h2>
       <div class="toolbar">
         <input v-if="resultApp" :value="findingQuery" class="search-input" type="search" aria-label="搜索敏感信息" placeholder="查找…" data-testid="finding-search" @input="emit('update:findingQuery', ($event.target as HTMLInputElement).value)">
+        <template v-if="resultApp">
+          <select v-model="exportFormat" class="export-format" data-testid="findings-export-format" aria-label="导出格式">
+            <option value="json">JSON</option>
+            <option value="sarif">SARIF</option>
+          </select>
+          <label class="check-inline export-redact"><input v-model="exportRedact" type="checkbox" data-testid="findings-export-redact"> 脱敏</label>
+          <button class="secondary small" type="button" :disabled="!!exporting" data-testid="findings-export" title="导出本次扫描的全部结果（不受当前筛选影响）" @click="requestExport">{{ exporting ? '导出中…' : '导出' }}</button>
+        </template>
         <button data-testid="copy-extract-results" class="secondary small" type="button" @click="emit('copyResults')">复制</button>
       </div>
     </header>
@@ -146,6 +166,9 @@ const emit = defineEmits<{
 }
 
 .search-input { max-width: 16rem; min-width: 11rem; }
+/* 全局 select 是 width:100%：表头这排只要内容宽，别把搜索框挤走。 */
+.findings-panel > .panel-header select { width: auto; }
+.export-redact { font-size: .76rem; white-space: nowrap; }
 .findings-table td:first-child, .findings-table td:last-child { white-space: nowrap; }
 .row-actions { display: flex; flex-wrap: nowrap; gap: .35rem; }
 .finding-pagination { align-items: center; border-top: 1px solid var(--border); color: var(--muted); display: flex; font-size: .78rem; gap: .45rem; justify-content: flex-end; padding: .55rem .7rem; }

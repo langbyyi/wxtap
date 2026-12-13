@@ -288,7 +288,7 @@ type toolAnnotations struct {
 // runs in the miniapp, or anything on disk.
 var readOnlyTools = map[string]bool{
 	"traffic_list": true, "traffic_get_body": true, "traffic_stats": true, "traffic_appids": true,
-	"engine_status": true, "hook_drain": true, "hook_stats": true,
+	"engine_status": true, "hook_drain": true, "hook_stats": true, "findings_export": true,
 	"wechat_status": true, "node_status": true,
 	"miniapp_list": true, "targets_list": true, "targets_probe": true,
 	"navigator_page_stack": true, "navigator_auto_visit_state": true, "navigator_blocked_redirects": true,
@@ -602,6 +602,20 @@ func (s *Server) tools() []toolDef {
 			}, "name")},
 		{Name: "scan_dir", Description: "Scan an unpacked wxapkg directory for sensitive information (credentials, IDs, URLs, OSS buckets). Findings are deduped by rule+value+file with the snippet windowed around the match and capped (total_findings/truncated report the rest) — the raw scanner report on a minified bundle is far too large to return. coverage states candidate/analyzed/ignored/truncated file counts, read/walk errors and the first issues, so a clean result can be told apart from an incomplete scan (only the first 2 MB of each oversized file is analyzed). Large directories run as a background job: the first call accepts it and answers {async:true, task_id, status:'started'}; call again with the same arguments to poll (status:'running' carries files_done/files_total; status:'error' reports a failure once, the next call retries); an unchanged directory answers instantly with cached:true",
 			InputSchema: schema(map[string]any{"dir": str}, "dir")},
+		{Name: "findings_export", Description: "Render findings already returned by scan_dir / miniapp_scan_sensitive as a JSON or SARIF 2.1.0 document (returned as text, not saved). Pass total_findings when the scan reported more than it returned (the scan tools cap at 60): the document is marked incomplete instead of pretending to be the whole scan. Raw evidence is redacted by default; redact:false returns it. Stable fingerprints survive redaction, so reports can be diffed across versions. Oversized documents are refused — export large reports from the GUI",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"format":         map[string]any{"type": "string", "enum": []string{"json", "sarif"}},
+					"findings":       map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"coverage":       map[string]any{"type": "object"},
+					"total_findings": integer,
+					"appid":          str,
+					"name":           str,
+					"redact":         map[string]any{"type": "boolean"},
+				},
+				"required": []string{"findings"},
+			}},
 		{Name: "miniapp_screenshot", Description: "Take a screenshot of the current miniapp page. A second text content block carries this capture's route/viewport/dpr — the capture targets the browser-level endpoint and can disagree with the page stack, so check it",
 			InputSchema: schema(map[string]any{"format": map[string]any{"type": "string", "enum": []string{"png", "jpeg"}}, "quality": integer})},
 		{Name: "miniapp_click", Description: "Click an element: by a11y-tree node_path (\"0/2/1\" = body's first child's third child's second — dispatches exparser tap when the component bridge answers, falling back to a DOM click; the reply says which via it used), by CSS selector (current page webview; a miss reads as an error), or coordinates. Coordinates are the page's CSS pixels (typically a 414x780 viewport) — NOT screenshot pixels: screenshots are scaled up by the device pixel ratio (~1.5x), so divide screenshot coords by (screenshot_width/viewport_width). A click outside the viewport is rejected with the viewport size instead of silently clicking nothing; a successful click returns the viewport it used",
@@ -827,7 +841,7 @@ var leanCatalog = map[string]bool{
 	"targets_probe": true,
 	// 采集与流量。
 	"hook_start": true, "hook_stop": true, "hook_drain": true,
-	"traffic_records": true, "traffic_get_body": true, "scan_dir": true,
+	"traffic_records": true, "traffic_get_body": true, "scan_dir": true, "findings_export": true,
 	// UI 与运行时。
 	"miniapp_screenshot": true, "miniapp_click": true, "miniapp_type": true,
 	"miniapp_navigate": true, "miniapp_evaluate": true, "miniapp_console_log": true,
@@ -1059,6 +1073,8 @@ func (s *Server) callTool(req *request) *response {
 			return ok(req, toolError("directory not found: "+args.Dir))
 		}
 		result = s.requestScan(args.Dir)
+	case "findings_export":
+		return s.findingsExportTool(req, params.Arguments)
 	case "hook_wait":
 		result, err = s.hookWait(ctx, params.Arguments)
 		if err != nil {

@@ -50,6 +50,8 @@ MCP 侧的读取工具在两种情况下使用：客户端无文件系统通道�
 
 `miniapp_scan_sensitive {appid}` — 对该 appid 的反编译产物执行结构化扫描（与 `scan_dir` 同采用异步受理、同参轮询与目录缓存协议），findings 含 `severity` / `confidence` / `file` / `line` / `masked`（脱敏后的展示形态）/ `privilege`。
 
+两个扫描工具的回包都带 `coverage`（候选/已分析/忽略/超 2 MB 截断/读取与目录访问失败计数、问题清单）：0 条命中不等于扫描完整，引用结论前先看覆盖。扫描结果可用 `findings_export {format:"json"|"sarif", findings, total_findings?, coverage?}` 渲染成 JSON 或 SARIF 2.1.0 文本；默认脱敏，`total_findings` 大于返回条数时文档标记 `incomplete`（扫描工具最多回 60 条）。
+
 前提：产物必须已存在（先执行第 2 步）；目录缺失时该项报错，不返回 0 结果。
 
 静态扫描仅提供线索，不验证凭据有效性。硬编码的 AppSecret 可能已被轮换，有效性需由第 5 步确认。

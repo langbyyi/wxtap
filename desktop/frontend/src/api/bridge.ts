@@ -115,6 +115,7 @@ const supportedMethods = new Set([
   'extract.decompileAll',
   'extract.defaultDir',
   'extract.delete',
+  'extract.exportFindings',
   'extract.openDir',
   'extract.inventory',
   'extract.packages',
