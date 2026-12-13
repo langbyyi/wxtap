@@ -3,13 +3,75 @@ package extract
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
 var defineModulePattern = regexp.MustCompile(`(?:^|[;}\n])\s*define\s*\(\s*["']([^"']+)["']\s*,\s*function\s*\([^)]*\)\s*\{`)
+
+// collectBundleFiles finds compiled bundle files at root and inside subpackage
+// directories, sorting root-level primary bundles before subpackage variants.
+func collectBundleFiles(root string, match func(lowerBase string) bool) ([]string, error) {
+	root = filepath.Clean(root)
+	var found []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != root && (entry.Name() == ".git" || entry.Name() == "node_modules" || entry.Name() == "__MACOSX") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if match(strings.ToLower(entry.Name())) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		iTop := filepath.Dir(found[i]) == root
+		jTop := filepath.Dir(found[j]) == root
+		if iTop != jTop {
+			return iTop
+		}
+		iSub := strings.Contains(strings.ToLower(filepath.Base(found[i])), ".sub")
+		jSub := strings.Contains(strings.ToLower(filepath.Base(found[j])), ".sub")
+		if iSub != jSub {
+			return !iSub
+		}
+		return found[i] < found[j]
+	})
+	return found, nil
+}
+
+func isAppServiceBundle(lowerBase string) bool {
+	return lowerBase == "app-service.js" || (strings.HasPrefix(lowerBase, "app-service.sub") && strings.HasSuffix(lowerBase, ".js"))
+}
+
+func isAppWXSSBundle(lowerBase string) bool {
+	return lowerBase == "app-wxss.js" || (strings.HasPrefix(lowerBase, "app-wxss.sub") && strings.HasSuffix(lowerBase, ".js"))
+}
+
+func isPageFrameBundle(lowerBase string) bool {
+	switch lowerBase {
+	case "page-frame.html", "page-frame.js", "pageframe.js":
+		return true
+	}
+	for _, prefix := range []string{"page-frame.sub", "pageframe.sub"} {
+		if strings.HasPrefix(lowerBase, prefix) && (strings.HasSuffix(lowerBase, ".html") || strings.HasSuffix(lowerBase, ".js")) {
+			return true
+		}
+	}
+	return false
+}
 
 // RestoreSourceTree restores developer-facing source files from the compiled
 // files produced by WeChat. It deliberately leaves the unpacked originals in
@@ -116,7 +178,22 @@ func restorePageConfigs(root string, config map[string]any) ([]string, error) {
 }
 
 func splitAppService(root string) ([]string, error) {
-	sourcePath := filepath.Join(root, "app-service.js")
+	sources, err := collectBundleFiles(root, isAppServiceBundle)
+	if err != nil || len(sources) == 0 {
+		return nil, err
+	}
+	var allWritten []string
+	for _, sourcePath := range sources {
+		written, err := splitAppServiceFile(root, sourcePath)
+		allWritten = append(allWritten, written...)
+		if err != nil {
+			return allWritten, err
+		}
+	}
+	return allWritten, nil
+}
+
+func splitAppServiceFile(root, sourcePath string) ([]string, error) {
 	data, err := os.ReadFile(sourcePath)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -284,7 +361,7 @@ func portableResourcePath(name string) string {
 
 func normalizeAppConfig(config map[string]any) {
 	if entry, ok := config["entryPagePath"].(string); ok {
-		config["entryPagePath"] = trimPageExtension(entry)
+		config["entryPagePath"] = strings.TrimPrefix(trimPageExtension(strings.ReplaceAll(entry, "\\", "/")), "/")
 	}
 	if global, ok := config["global"].(map[string]any); ok {
 		if window, ok := global["window"].(map[string]any); ok {
@@ -331,14 +408,14 @@ func normalizeAppConfig(config map[string]any) {
 		if !ok {
 			continue
 		}
-		name = trimPageExtension(name)
+		name = strings.TrimPrefix(trimPageExtension(strings.ReplaceAll(name, "\\", "/")), "/")
 		if isSubpackagePage(name, roots) {
 			continue
 		}
 		mainPages = append(mainPages, name)
 	}
 	entry, _ := config["entryPagePath"].(string)
-	if entry != "" {
+	if entry != "" && !isSubpackagePage(entry, roots) {
 		if !containsPage(mainPages, entry) {
 			mainPages = append([]any{entry}, mainPages...)
 		} else {

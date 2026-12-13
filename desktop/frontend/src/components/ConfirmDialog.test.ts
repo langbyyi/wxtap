@@ -56,4 +56,29 @@ describe('ConfirmDialog', () => {
     expect(document.activeElement).toBe(trigger);
     wrapper.unmount();
   });
+
+  it('focuses cancel by default on danger dialogs and traps Tab within actions', async () => {
+    const wrapper = mount(ConfirmDialog, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        title: '清空数据库',
+        message: '此操作不可恢复',
+        tone: 'danger',
+        testId: 'confirm-danger',
+      },
+    });
+    await flushPromises();
+
+    const cancelEl = wrapper.get('.modal-actions .secondary').element;
+    const confirmEl = wrapper.get('[data-testid="confirm-danger"]').element;
+    expect(document.activeElement).toBe(cancelEl);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true }));
+    expect(document.activeElement).toBe(confirmEl);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+    expect(document.activeElement).toBe(cancelEl);
+    wrapper.unmount();
+  });
 });

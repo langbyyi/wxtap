@@ -325,6 +325,10 @@ func TestCancelledWhileQueuedLeavesTheConnectionAlive(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected the queued call to fail with its own timeout")
 		}
+		coreErr, ok := err.(*CoreError)
+		if !ok || coreErr.Code != 1002 {
+			t.Fatalf("queued timeout = %v, want CoreError 1002", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("queued call never returned")
 	}
@@ -390,4 +394,28 @@ func withTimeout(t *testing.T, d time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// Closing a client while its reader is actively pushing unsolicited events must
+// never panic with "send on closed channel".
+func TestCloseRacesIncomingEventsWithoutPanic(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		pr, pw := io.Pipe()
+		client := NewClient(pr, newBlockedWriter())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 64; j++ {
+				if _, err := pw.Write([]byte(`{"event":"console","payload":{"seq":1}}` + "\n")); err != nil {
+					return
+				}
+			}
+		}()
+		_ = client.Close()
+		_ = pw.Close()
+		wg.Wait()
+		for range client.Events() {
+		}
+	}
 }

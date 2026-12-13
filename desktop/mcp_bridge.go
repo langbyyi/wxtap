@@ -173,7 +173,21 @@ func mcpScan(ctx context.Context, dir string, progress func(done, total int)) (m
 // buildMCPServer assembles the MCP server over fresh providers. profile is
 // the tools/list advertisement ("lean" or "all").
 func buildMCPServer(profile string) *mcp.Server {
+	server, _ := buildMCPServerWithLifecycle(profile, false)
+	return server
+}
+
+func buildMCPServerWithLifecycle(profile string, withBackground bool) (*mcp.Server, func()) {
 	app := NewApp()
+	var cancel context.CancelFunc
+	if withBackground {
+		// Install a non-Wails lifecycle context (wailsReady stays false so
+		// wailsContext() returns nil) so setupIPC starts the status poller and
+		// console collector in `-mcp` stdio mode too.
+		var ctx context.Context
+		ctx, cancel = context.WithCancel(context.Background())
+		app.ctx = ctx
+	}
 	deps := mcp.Deps{Scan: mcpScan, SkillsDir: resolveSkillsDir(), ToolProfile: profile, AllowedCodeRoot: app.extractOutputRoot(), Version: appVersion}
 
 	repo, err := traffic.Open(resolveDBPath(), resolveMigrationsDir(exeDir()))
@@ -186,7 +200,13 @@ func buildMCPServer(profile string) *mcp.Server {
 	deps.Core = &appMCPCore{bridge: &engineBridge{app: app}}
 	deps.AppBridge = &mcpAppBridge{app: app}
 
-	return mcp.New(deps)
+	cleanup := func() {
+		if cancel != nil {
+			cancel()
+		}
+		app.shutdown(context.Background())
+	}
+	return mcp.New(deps), cleanup
 }
 
 // appMCPCore adapts the App's engine bridge to the MCP core surface: the SSE
@@ -271,7 +291,8 @@ func buildAppMCPServer(a *App, profile string) *mcp.Server {
 // runMCPStdio serves MCP over stdio until EOF. Stdout belongs to the MCP
 // transport, so diagnostics go to stderr only.
 func runMCPStdio(profile string) int {
-	server := buildMCPServer(profile)
+	server, cleanup := buildMCPServerWithLifecycle(profile, true)
+	defer cleanup()
 	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		return 1
 	}

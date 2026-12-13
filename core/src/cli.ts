@@ -15,8 +15,12 @@ const loadHookScript = (name: string) => readFile(join(hooksDir, hookScriptFileN
 
 // The Frida attach flow is shared; only the host-process lookup and the
 // address-table directory differ between WeChat builds.
-runCore(process.stdin, process.stdout, createRuntimeForPlatform(process.platform, resourceRoot), loadHookScript).catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : "core terminated unexpectedly";
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+runCore(process.stdin, process.stdout, createRuntimeForPlatform(process.platform, resourceRoot), loadHookScript)
+  .then(() => {
+    process.exit(0);
+  })
+  .catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : "core terminated unexpectedly";
+    process.stderr.write(`${message}\n`);
+    process.exit(1);
+  });

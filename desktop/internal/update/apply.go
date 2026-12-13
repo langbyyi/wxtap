@@ -262,7 +262,7 @@ func swapInto(staged, installRoot string, lay layout) error {
 	swapped := make([]layoutEntry, 0, len(lay.entries))
 	rollback := func() {
 		for index := len(swapped) - 1; index >= 0; index-- {
-			_ = restoreEntry(installRoot, swapped[index].target)
+			_ = restoreEntry(staged, installRoot, swapped[index])
 		}
 	}
 	for _, entry := range lay.entries {
@@ -285,6 +285,10 @@ func swapInto(staged, installRoot string, lay layout) error {
 			hadOld = true
 		}
 		if err := movePath(source, target); err != nil {
+			// A cross-volume copy fallback may have partially populated target;
+			// remove it before renaming aside back or os.Rename fails on a
+			// non-empty directory.
+			_ = os.RemoveAll(target)
 			if hadOld {
 				_ = os.Rename(aside, target)
 			}
@@ -297,14 +301,20 @@ func swapInto(staged, installRoot string, lay layout) error {
 }
 
 // restoreEntry puts an entry's previous version back after a later entry in
-// the same swap failed. An entry that did not exist before the swap is left as
-// it is: there is no previous version to restore, and removing the new one
-// would only widen the damage.
-func restoreEntry(installRoot, target string) error {
-	path := filepath.Join(installRoot, target)
+// the same swap failed, moving the staged copy back into staged first so the
+// pending update remains complete for a retry instead of failing validation on
+// the next launch.
+func restoreEntry(staged, installRoot string, entry layoutEntry) error {
+	path := filepath.Join(installRoot, entry.target)
 	aside := path + ".old"
 	if _, err := os.Stat(aside); err != nil {
 		return nil
+	}
+	source := filepath.Join(staged, entry.staged)
+	if _, err := os.Stat(source); os.IsNotExist(err) {
+		if _, pathErr := os.Stat(path); pathErr == nil {
+			_ = movePath(path, source)
+		}
 	}
 	if err := os.RemoveAll(path); err != nil {
 		return err

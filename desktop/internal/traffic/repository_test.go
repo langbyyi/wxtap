@@ -478,3 +478,44 @@ func TestListClampsPageWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestRecentRecordsForAuditOrdersByCapturedAtAndRoundTripsSmallGzipMagic(t *testing.T) {
+	repo := openTestRepo(t)
+	ctx := context.Background()
+	older := time.Date(2026, 9, 19, 1, 0, 0, 0, time.UTC)
+	newer := older.Add(10 * time.Minute)
+
+	smallGzipMagic := []byte{0x1f, 0x8b, 'n', 'o', 't', '-', 'g', 'z', 'i', 'p'}
+	records := []Record{
+		{
+			ID: "old-high-seq", Seq: 500, CapturedAt: older, APIType: "wxapi", Name: "request",
+			AppID: "wx-a", Status: StatusSuccess, DurationMs: 88, RequestBody: []byte(`{"a":1}`),
+		},
+		{
+			ID: "new-low-seq", Seq: 1, CapturedAt: newer, APIType: "wxapi", Name: "request",
+			AppID: "wx-a", Status: StatusSuccess, DurationMs: 12, RequestBody: smallGzipMagic,
+		},
+	}
+	if _, err := repo.InsertBatch(ctx, records); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	auditRows, err := repo.RecentRecordsForAppID(ctx, "wx-a", "", "", 1)
+	if err != nil {
+		t.Fatalf("RecentRecordsForAppID: %v", err)
+	}
+	if len(auditRows) != 1 || auditRows[0].ID != "new-low-seq" {
+		t.Fatalf("audit window returned %+v, want newest record new-low-seq despite lower seq", auditRows)
+	}
+	if string(auditRows[0].RequestBody) != string(smallGzipMagic) {
+		t.Fatalf("small body with gzip magic bytes corrupted: got %x want %x", auditRows[0].RequestBody, smallGzipMagic)
+	}
+
+	page, err := repo.List(ctx, ListFilter{PageSize: 10, AppID: "wx-a"})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(page.Items) != 2 || page.Items[0].DurationMs != 12 || page.Items[1].DurationMs != 88 {
+		t.Fatalf("InsertBatch must persist duration_ms, got %+v", page.Items)
+	}
+}

@@ -18,14 +18,14 @@
 
 两种失败形态需区分处理：
 
-- **未探测到包目录** — 工具报错 `Cannot find wxapkg packages directory. Provide packages_dir parameter.`，此时不返回 appid 清单。应改用 `extract_inventory`（缺省广播）自行定位目录，或用 `miniapp_list_packages`。
+- **未探测到包目录** — 工具报错 `Cannot find wxapkg packages directory. Provide packages_dir parameter.`，此时不返回 appid 清单。应优先用 `extract_inventory`（缺省广播）定位包目录；若以 `-tools=all` 启动也可调用 `miniapp_list_packages`。
 - **目录中不含该 appid 的 wxapkg** — 不报错，返回 `{error:"No wxapkg found for <appid>", available_appids:[…]}`（最多 20 项，字典序）。此为正常结果，按 `available_appids` 更换目标。
 
-产物位置：`code_projects` 直接列出已有工程及其绝对路径（缺省广播），或用 `paths_get` 的 `outputDir`。
+产物位置：`code_projects` 直接列出已有工程及其绝对路径（缺省广播）；若以 `-tools=all` 启动也可读 `paths_get` 的 `outputDir`。
 
 ## 3. 检索与阅读
 
-**读取反编译产物优先直接访问源码目录。** 先用 MCP 取得绝对根路径：`code_projects` 返回各工程的绝对路径，`code_tree {appid}` 返回单个工程的顶层结构与根路径，`paths_get` 的 `outputDir` 返回产物根目录（三者中只有 `paths_get` 不在缺省广播目录中，照名调用有效）。随后用文件系统工具直接读取与检索。该方式无截断、无结果条数上限，检索能力也强于工具内置检索。
+**读取反编译产物优先直接访问源码目录。** 先用 MCP 取得绝对根路径：`code_projects` 返回各工程的绝对路径，`code_tree {appid}` 返回单个工程的顶层结构与根路径（若以 `-tools=all` 启动，还可读 `paths_get` 的 `outputDir`；缺省 lean 模式下 `paths_get` 与 `miniapp_list_packages` 未暴露）。随后用文件系统工具直接读取与检索。该方式无截断、无结果条数上限，检索能力也强于工具内置检索。
 
 MCP 侧的读取工具在两种情况下使用：客户端无文件系统通道（如远程 HTTP 接入），或仅需读取少量确定内容。其行为边界如下：
 
@@ -34,7 +34,7 @@ MCP 侧的读取工具在两种情况下使用：客户端无文件系统通道�
 - `miniapp_search_code {root, query, regex?, max_results?}` — 全文或正则检索，`root` 取 `code_projects` 返回的绝对路径（越界会被拒绝）。结果可能截断（`truncated:true`），需要更全结果时应缩窄 query 或按主题分批检索；`max_results` 缺省 200。
 - `miniapp_read_file {path, max_length?}` — 读取文件内容（`max_length` 缺省 10 万字符，截断时标注 `truncated:true`）。
 
-根目录限制只作用于 `miniapp_read_file` 与 `miniapp_search_code`（越界被拒），`code_tree` 由产物根路径构造；`code_list_dir` 无此限制，可列出磁盘上任意目录。`scan_dir {dir}` 对整个目录执行敏感信息分析（凭据、证件号、URL、OSS bucket 等），返回分类计数与报告。
+根目录限制同时作用于 `miniapp_read_file`、`miniapp_search_code` 与 `code_list_dir`（越界均被拒），`code_tree` 由产物根路径构造。`scan_dir {dir}` 对整个目录执行敏感信息分析（凭据、证件号、URL、OSS bucket 等）：首次调用异步受理并返回 `{async:true, status:"started"}`，再次以相同参数调用轮询进度或读取缓存结果。
 
 推荐检索主题（逐个执行）：
 
@@ -48,7 +48,7 @@ MCP 侧的读取工具在两种情况下使用：客户端无文件系统通道�
 
 ## 4. 敏感信息扫描
 
-`miniapp_scan_sensitive {appid}` — 对该 appid 的反编译产物执行结构化扫描，findings 含 `severity` / `confidence` / `file` / `line` / `masked`（脱敏后的展示形态）/ `privilege`。
+`miniapp_scan_sensitive {appid}` — 对该 appid 的反编译产物执行结构化扫描（与 `scan_dir` 同采用异步受理、同参轮询与目录缓存协议），findings 含 `severity` / `confidence` / `file` / `line` / `masked`（脱敏后的展示形态）/ `privilege`。
 
 前提：产物必须已存在（先执行第 2 步）；目录缺失时该项报错，不返回 0 结果。
 

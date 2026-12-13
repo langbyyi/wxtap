@@ -10,15 +10,17 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
 func (s *SSEServer) handleStreamable(w http.ResponseWriter, r *http.Request) {
-	// 绑定在 127.0.0.1 上，但 DNS rebinding 防护仍要校验 Host：浏览器页面
-	// 可以对 loopback 发跨站 POST。
-	if host := r.Host; !isLoopbackHost(host) {
-		http.Error(w, "invalid host", http.StatusForbidden)
+	// 绑定在 127.0.0.1 上，但 DNS rebinding 与跨站请求防护仍要校验 Host 与 Origin：
+	// 浏览器页面可以对 loopback 发跨站 POST。
+	if !isLoopbackHost(r.Host) || !isAllowedOrigin(r.Header.Get("Origin")) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	switch r.Method {
@@ -36,10 +38,17 @@ func (s *SSEServer) handleStreamable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SSEServer) handleStreamablePost(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+	if !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
 		http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
 		return
 	}
+	reqCtx, endPost, ok := s.beginPost(r)
+	if !ok {
+		http.Error(w, "server stopping", http.StatusServiceUnavailable)
+		return
+	}
+	defer endPost()
+
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSSEBodyBytes))
 	if err != nil {
 		if errors.As(err, new(*http.MaxBytesError)) {
@@ -58,12 +67,11 @@ func (s *SSEServer) handleStreamablePost(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	// 断连即取消：客户端放弃的请求不再继续服务端长轮询（hook_drain waitMs、
+	// 断连或服务关闭即取消：客户端放弃的请求不再继续服务端长轮询（hook_drain waitMs、
 	// hook_wait、暂停等待都监视这个 ctx）。
-	req.ctx = r.Context()
-	// 通知（无 id）不产生应答；202 Accepted 即规范要求的确认。
-	if req.ID == nil {
-		s.server.dispatchSafely(&req)
+	req.ctx = reqCtx
+	// 通知（无 id 或 notifications/*）不产生应答；202 Accepted 即规范要求的确认。
+	if isNotification(&req) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -83,8 +91,31 @@ func (s *SSEServer) handleStreamablePost(w http.ResponseWriter, r *http.Request)
 }
 
 func isLoopbackHost(host string) bool {
-	if index := strings.LastIndex(host, ":"); index >= 0 && !strings.Contains(host, "]") {
-		host = host[:index]
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
 	}
-	return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+// isAllowedOrigin accepts CLI/native MCP clients (empty Origin) and loopback /
+// local DevTools origins while rejecting browser cross-site requests.
+func isAllowedOrigin(origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "devtools":
+		return true
+	case "http", "https":
+		return isLoopbackHost(parsed.Host)
+	default:
+		return false
+	}
 }

@@ -15,6 +15,9 @@ export function runCore(
   const consoleSink = (entry: Record<string, unknown>) => {
     output.write(`${JSON.stringify({ event: "console", payload: entry })}\n`);
   };
-  const app = new CoreApp(new Engine(runtime), undefined, loadHookScript, consoleSink);
-  return serve(input, output, (request) => app.handle(request));
+  const engine = new Engine(runtime);
+  const app = new CoreApp(engine, undefined, loadHookScript, consoleSink);
+  return serve(input, output, (request) => app.handle(request)).finally(async () => {
+    await engine.stop().catch(() => undefined);
+  });
 }

@@ -141,7 +141,10 @@ func (c *Checker) SyncDir(dir string, localDir string) SyncResult {
 		if err != nil {
 			continue
 		}
-		if err := os.WriteFile(localPath, data, 0o600); err == nil {
+		if len(entry.SHA) == 40 && !strings.EqualFold(blobSHA(data), entry.SHA) {
+			continue
+		}
+		if err := writeSyncedFileAtomic(localPath, data); err == nil {
 			result.Updated++
 		}
 	}
@@ -207,6 +210,10 @@ func (c *Checker) download(downloadURL string) ([]byte, error) {
 	if downloadURL == "" {
 		return nil, fmt.Errorf("listing entry carries no download URL")
 	}
+	parsed, err := url.Parse(downloadURL)
+	if err != nil || !allowedSyncDownloadURL(parsed) {
+		return nil, fmt.Errorf("disallowed download URL %q", downloadURL)
+	}
 	resp, err := c.http.Get(downloadURL)
 	if err != nil {
 		return nil, err
@@ -216,6 +223,48 @@ func (c *Checker) download(downloadURL string) ([]byte, error) {
 		return nil, fmt.Errorf("HTTP %d for %s", resp.StatusCode, downloadURL)
 	}
 	return readCappedBody(resp.Body, maxObjectBytes)
+}
+
+func allowedSyncDownloadURL(parsed *url.URL) bool {
+	if parsed == nil || parsed.Host == "" {
+		return false
+	}
+	if parsed.Scheme == "https" {
+		return true
+	}
+	if parsed.Scheme == "http" {
+		host := strings.ToLower(parsed.Hostname())
+		return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	}
+	return false
+}
+
+func writeSyncedFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".wxtap-sync-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // blobSHA is the git object name of a file's contents: sha1 over the

@@ -6,7 +6,7 @@ import { findMacWmpfTarget } from "./darwin-target.js";
 import { addressTableCoverage } from "./address-table.js";
 import { findWindowsWmpfTarget, isWindowsWeChatProcess, type ProcessInfo } from "./win32-target.js";
 import { wmpfTargetFailureCode } from "./wmpf-target-error.js";
-import { MODERN_LAYOUT_BUILD, parseDetectedWindowsTable, type DetectedWindowsOffsets, type WindowsAddressTable } from "./windows-auto-detect.js";
+import { MIN_AUTODETECT_BUILD, MODERN_LAYOUT_BUILD, parseDetectedWindowsTable, type DetectedWindowsOffsets, type WindowsAddressTable } from "./windows-auto-detect.js";
 
 export type WmpfTarget = {
   pid: number;
@@ -92,6 +92,7 @@ function logScriptMessage(message: unknown): void {
 export type FridaSession = {
   createScript(source: string): Promise<FridaScript>;
   detach(): Promise<void>;
+  detached?: { connect(callback: (reason?: unknown) => void): void };
 };
 
 export type FridaDevice = {
@@ -170,9 +171,13 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
     const device = await this.getDevice();
     const target = await this.platform.findTarget(await device.enumerateProcesses({ scope: "metadata" }));
     const hook = await readFile(join(this.resourceRoot, "frida", "hook.js"), "utf8");
+    if (!hook.includes("@@CONFIG@@")) throw new Error("frida hook is missing @@CONFIG@@ placeholder");
     let config = await this.readStaticConfig(target.version);
     let session: FridaSession | undefined;
     if (config !== undefined) {
+      // Note: do not gate attach on this.hostArch() here — hostArch() is Node's
+      // arch (e.g. x64 under Rosetta), whereas hook.js inspects the target
+      // WeChat process's own Process.arch inside resolveArchConfig().
       console.error(`[core] 使用静态地址表：微信构建 ${target.version}`);
     } else {
       if (!this.canAutoDetect(target.version)) {
@@ -195,11 +200,17 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
         throw new Error(`微信构建 ${target.version} 无静态地址表，自动检测失败：${detail}`, { cause: error });
       }
     }
-    if (!hook.includes("@@CONFIG@@")) throw new Error("frida hook is missing @@CONFIG@@ placeholder");
-    const source = hook.replace("@@CONFIG@@", JSON.stringify(config));
+    const source = hook.replace("@@CONFIG@@", () => JSON.stringify(config));
     session ??= await this.attachTarget(device, target.pid);
 
     try {
+      const attachedSession = session;
+      attachedSession.detached?.connect(() => {
+        if (this.session === attachedSession) {
+          console.error("[core] Frida 会话已断开（宿主进程退出或重启），释放调试服务");
+          void this.stop().catch(() => undefined);
+        }
+      });
       const script = await session.createScript(source);
       script.message?.connect(logScriptMessage);
       this.session = session;
@@ -304,7 +315,7 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
 
   /** Whether the offset detector can stand in for a missing address table. */
   private canAutoDetect(version: number): boolean {
-    return this.platform.configDir === "win" && version < MODERN_LAYOUT_BUILD;
+    return this.platform.configDir === "win" && version >= MIN_AUTODETECT_BUILD && version < MODERN_LAYOUT_BUILD;
   }
 
   /** A build with no static table reads very differently per platform: Windows
@@ -317,6 +328,10 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
     }
     if (version >= MODERN_LAYOUT_BUILD) {
       return `该构建用新结构布局（WMPF ≥ ${MODERN_LAYOUT_BUILD}），自动检测只认旧布局：` +
+        `需补充 resources/frida/config/win/addresses.${version}.json`;
+    }
+    if (version < MIN_AUTODETECT_BUILD) {
+      return `该旧构建（WMPF < ${MIN_AUTODETECT_BUILD}）结构体偏移与自动检测器不兼容：` +
         `需补充 resources/frida/config/win/addresses.${version}.json`;
     }
     return "没有这份构建的静态地址表，启动时会自动检测偏移";
@@ -361,19 +376,39 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
     // would reject an orphaned promise 90s later (unhandled rejection).
     let timer: ReturnType<typeof setTimeout> | undefined;
     const result = new Promise<WindowsAddressTable>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("自动检测地址表超时；请确认微信中已打开小程序后重试")), 300000);
+      let settled = false;
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      };
+      const succeed = (table: WindowsAddressTable) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(table);
+      };
+      timer = setTimeout(() => fail(new Error("自动检测地址表超时；请确认微信中已打开小程序后重试")), 300000);
+      session.detached?.connect(() => {
+        fail(new Error("微信小程序进程已退出，请重新打开小程序后重试"));
+      });
       detector.message?.connect((message) => {
         const { type, payload, description } = message as { type?: string; payload?: { type?: string; config?: DetectedWindowsOffsets; moduleSize?: number; error?: string; done?: number; total?: number } | undefined; description?: string };
         if (type === "error") {
           // A script-level exception (e.g. an API missing on this Frida build)
           // would otherwise surface only as the timeout.
-          clearTimeout(timer); reject(new Error(`自动检测地址表失败：${payload?.error ?? description ?? "脚本异常"}`));
+          fail(new Error(`自动检测地址表失败：${payload?.error ?? description ?? "脚本异常"}`));
         } else if (payload?.type === "wmpf-offsets" && payload.config && typeof payload.moduleSize === "number") {
-          clearTimeout(timer); resolve(parseDetectedWindowsTable(payload.config, payload.moduleSize, version));
+          try {
+            succeed(parseDetectedWindowsTable(payload.config, payload.moduleSize, version));
+          } catch (error) {
+            fail(error instanceof Error ? error : new Error(String(error)));
+          }
         } else if (payload?.type === "wmpf-offsets-progress") {
           console.error(`[core] 自动检测进度 ${payload.done}/${payload.total}`);
         } else if (payload?.type === "wmpf-offsets-error") {
-          clearTimeout(timer); reject(new Error(`自动检测地址表失败：${payload.error ?? "未知错误"}`));
+          fail(new Error(`自动检测地址表失败：${payload.error ?? "未知错误"}`));
         }
       });
     });

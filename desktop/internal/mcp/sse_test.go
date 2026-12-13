@@ -153,6 +153,32 @@ func TestSSENotificationsAreNotAnswered(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("notification status: %d", resp.StatusCode)
 	}
+
+	// Send a real request right after: the next SSE event must be id=99,
+	// proving no bogus -32601 error frame was queued for the notification.
+	pingResp, err := http.Post(httpServer.URL+endpoint, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":99,"method":"ping"}`))
+	if err != nil {
+		t.Fatalf("post ping: %v", err)
+	}
+	pingResp.Body.Close()
+	event, data := readEvent(t, reader)
+	if event != "message" || !strings.Contains(data, `"id":99`) {
+		t.Fatalf("expected ping reply first on stream, got event=%q data=%s", event, data)
+	}
+}
+
+func TestIsLoopbackHostAcceptsIPv6WithPort(t *testing.T) {
+	for _, valid := range []string{"127.0.0.1", "127.0.0.1:8765", "localhost", "localhost:8765", "::1", "[::1]", "[::1]:8765"} {
+		if !isLoopbackHost(valid) {
+			t.Fatalf("expected %q to be accepted as loopback", valid)
+		}
+	}
+	for _, invalid := range []string{"evil.example", "evil.example:8765", "127.0.0.1.evil.example:8765", "192.168.1.2:8765"} {
+		if isLoopbackHost(invalid) {
+			t.Fatalf("expected %q to be rejected", invalid)
+		}
+	}
 }
 
 // A loopback POST must not be able to balloon memory: MCP messages are small,
@@ -202,5 +228,36 @@ func TestSSEDoesNotAdvertiseWildcardCORS(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if origin := resp.Header.Get("Access-Control-Allow-Origin"); origin != "" {
 		t.Fatalf("SSE advertised %q", origin)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site Origin must be rejected with 403, got %d", resp.StatusCode)
+	}
+}
+
+func TestStreamableRejectsCrossSiteOriginAndNullID(t *testing.T) {
+	sse := NewSSE(New(Deps{}))
+	httpServer := httptest.NewServer(sse.Handler())
+	defer httpServer.Close()
+
+	crossReq, _ := http.NewRequest(http.MethodPost, httpServer.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	crossReq.Header.Set("Content-Type", "application/json")
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossResp, err := http.DefaultClient.Do(crossReq)
+	if err != nil {
+		t.Fatalf("cross-site POST /mcp: %v", err)
+	}
+	crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site POST /mcp status = %d, want 403", crossResp.StatusCode)
+	}
+
+	nullIDResp, err := http.Post(httpServer.URL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":null,"method":"ping"}`))
+	if err != nil {
+		t.Fatalf("null id POST /mcp: %v", err)
+	}
+	defer nullIDResp.Body.Close()
+	body, _ := io.ReadAll(nullIDResp.Body)
+	if nullIDResp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"-32600"`) && !strings.Contains(string(body), `-32600`) {
+		t.Fatalf("null id must return JSON-RPC -32600 Invalid Request, status=%d body=%s", nullIDResp.StatusCode, body)
 	}
 }

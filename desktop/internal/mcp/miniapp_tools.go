@@ -89,19 +89,10 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 		// devicePixelRatio 放大（1.5x 时宽约 621）。落点在视口外必然什么都没
 		// 点到，静默 ok:true 会把 agent 引去怀疑页面而不是坐标。
 		viewport, vpErr := s.cdp(ctx, "Page.getLayoutMetrics", map[string]any{}, 5000)
-		if vpErr == nil {
-			content, _ := nested(vpErr, "result", "css", "contentSize").(map[string]any)
-			layout, _ := nested(vpErr, "result", "css", "layoutViewport").(map[string]any)
-			width, _ := layout["clientWidth"].(float64)
-			height, _ := layout["clientHeight"].(float64)
-			if cw, ok := content["width"].(float64); ok && width == 0 {
-				width = cw
-			}
-			if ch, ok := content["height"].(float64); ok && height == 0 {
-				height = ch
-			}
-			if width > 0 && height > 0 && (x < 0 || y < 0 || x >= width || y >= height) {
-				return nil, fmt.Errorf("x,y (%g,%g) is outside the page viewport (0,0–%gx%g). Coordinates are CSS pixels, not screenshot pixels — screenshots are scaled by the device pixel ratio; divide screenshot coords by (screenshot_width/viewport_width)", x, y, width, height)
+		vpWidth, vpHeight := extractViewportSize(viewport)
+		if vpErr == nil && vpWidth > 0 && vpHeight > 0 {
+			if x < 0 || y < 0 || x >= vpWidth || y >= vpHeight {
+				return nil, fmt.Errorf("x,y (%g,%g) is outside the page viewport (0,0–%gx%g). Coordinates are CSS pixels, not screenshot pixels — screenshots are scaled by the device pixel ratio; divide screenshot coords by (screenshot_width/viewport_width)", x, y, vpWidth, vpHeight)
 			}
 		}
 		for _, eventType := range []string{"mousePressed", "mouseReleased"} {
@@ -110,8 +101,8 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 			}
 		}
 		result := map[string]any{"ok": true, "x": x, "y": y}
-		if layout, _ := nested(viewport, "result", "css", "layoutViewport").(map[string]any); layout != nil {
-			result["viewport"] = map[string]any{"width": layout["clientWidth"], "height": layout["clientHeight"]}
+		if vpErr == nil && vpWidth > 0 && vpHeight > 0 {
+			result["viewport"] = map[string]any{"width": vpWidth, "height": vpHeight}
 		}
 		return result, nil
 	case "miniapp_type":
@@ -150,7 +141,7 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 				if v, ok := entry["valueLen"].(float64); ok {
 					length = int(v)
 				}
-				if length == 0 {
+				if length == 0 && text != "" {
 					return map[string]any{"ok": false, "error": "the input event delivered an empty value", "value_len": 0}, nil
 				}
 				return map[string]any{"ok": true, "value_len": length, "via": "component-input"}, nil
@@ -201,14 +192,26 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 			// ——改在该页 webview 上下文里调 navigateBack，实测这样才回得动。
 			if method == "navigateBack" {
 				if rbErr := s.navigateBackInPageWebview(ctx, delta); rbErr == nil {
-					result["ok"] = true
 					result["note"] = "dispatched inside the page webview (the appservice dispatch was refused)"
+					if beforeDepth > 1 {
+						observed, verifyErr := s.verifyNavigation(ctx, "navigateBack", "", delta, beforeDepth, beforeTop)
+						result["route_observed"] = observed
+						if verifyErr != nil {
+							result["ok"] = false
+							result["error"] = verifyErr.Error()
+							return result, nil
+						}
+					}
+					result["ok"] = true
 					return result, nil
 				}
 			}
 			return nil, err
 		}
-		observed, verifyErr := s.verifyNavigation(ctx, method, strings.TrimPrefix(route, "/"), delta, beforeDepth, beforeTop)
+		expectedRoute := strings.TrimPrefix(route, "/")
+		expectedRoute, _, _ = strings.Cut(expectedRoute, "?")
+		expectedRoute, _, _ = strings.Cut(expectedRoute, "#")
+		observed, verifyErr := s.verifyNavigation(ctx, method, expectedRoute, delta, beforeDepth, beforeTop)
 		if verifyErr != nil {
 			result["ok"] = false
 			result["error"] = verifyErr.Error()
@@ -582,6 +585,9 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 		availableSet := map[string]bool{}
 		for _, item := range packages {
 			pkg := objectMap(item)
+			if pathStr, _ := pkg["path"].(string); strings.TrimSpace(pathStr) == "" {
+				continue
+			}
 			candidate, _ := pkg["appid"].(string)
 			if candidate != "" {
 				availableSet[candidate] = true
@@ -711,7 +717,8 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 		}
 		data["content"] = content
 		data["path"] = path
-		data["truncated"] = truncated
+		prevTruncated, _ := data["truncated"].(bool)
+		data["truncated"] = prevTruncated || truncated
 		return data, nil
 	case "miniapp_search_code":
 		root := stringArg(args, "root", "")
@@ -757,8 +764,13 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 		}
 		packages := anySlice(objectMap(result)["packages"])
 		details := map[string][]map[string]any{}
+		totalPackages := 0
 		for _, item := range packages {
 			pkg := objectMap(item)
+			if pathStr, _ := pkg["path"].(string); strings.TrimSpace(pathStr) == "" {
+				continue
+			}
+			totalPackages++
 			appid, _ := pkg["appid"].(string)
 			if appid == "" {
 				appid = "unknown"
@@ -770,7 +782,7 @@ func (s *Server) callMiniappTool(ctx context.Context, name string, raw json.RawM
 			appids = append(appids, appid)
 		}
 		sort.Strings(appids)
-		return map[string]any{"packages_dir": packagesDir, "appids": appids, "total_packages": len(packages), "details": details}, nil
+		return map[string]any{"packages_dir": packagesDir, "appids": appids, "total_packages": totalPackages, "details": details}, nil
 	case "miniapp_get_skills":
 		return readSkills(s.deps.SkillsDir)
 	case "miniapp_set_breakpoint":
@@ -1099,7 +1111,18 @@ func (s *Server) cdp(ctx context.Context, method string, params map[string]any, 
 	if s.deps.Core == nil {
 		return nil, fmt.Errorf("core engine unavailable")
 	}
-	return s.deps.Core.CDPCommand(ctx, method, params, timeoutMs)
+	resp, err := s.deps.Core.CDPCommand(ctx, method, params, timeoutMs)
+	if err != nil {
+		return nil, err
+	}
+	if errEnvelope, ok := nested(resp, "error").(map[string]any); ok {
+		message, _ := errEnvelope["message"].(string)
+		if message == "" {
+			message = fmt.Sprintf("CDP error: %v", errEnvelope)
+		}
+		return nil, fmt.Errorf("%s", message)
+	}
+	return resp, nil
 }
 
 func (s *Server) appCall(ctx context.Context, method string, params map[string]any) (any, error) {
@@ -1333,10 +1356,15 @@ func (s *Server) verifyNavigation(ctx context.Context, method, expected string, 
 					// 分发前的栈读不到，深度收敛无从谈起——分发成功即认。
 					return observed, nil
 				}
-				// 深度真的减了 delta 即为落地。不看栈顶路由：相同页面连压两次
-				// 再回退时栈顶路由不变，拿它比对会把真落地误判成假 ok。
-				if depth > 0 && depth <= beforeDepth-delta {
-					return observed, nil
+				// 深度真的减了 delta（或已回退到根页 1，当 beforeDepth > 1 且 delta >= beforeDepth 时）即为落地。
+				if beforeDepth > 1 {
+					targetDepth := beforeDepth - delta
+					if targetDepth < 1 {
+						targetDepth = 1
+					}
+					if depth > 0 && depth <= targetDepth {
+						return observed, nil
+					}
 				}
 			} else if observed != "" && observed == expected {
 				return observed, nil
@@ -1345,7 +1373,11 @@ func (s *Server) verifyNavigation(ctx context.Context, method, expected string, 
 		if time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(navigationVerifyPoll)
+		select {
+		case <-ctx.Done():
+			return observed, ctx.Err()
+		case <-time.After(navigationVerifyPoll):
+		}
 	}
 	if method == "navigateBack" {
 		return observed, fmt.Errorf("navigation did not land: stack depth did not shrink by %d within %s (top layer: %q)", delta, navigationVerifyTimeout, observed)
@@ -1385,8 +1417,14 @@ func (s *Server) navigateBackInPageWebview(ctx context.Context, delta int) error
 	if err != nil {
 		return err
 	}
-	_, err = s.evaluate(ctx, fmt.Sprintf(`new Promise(function(r){wx.navigateBack({delta:%d,complete:r})})`, delta), true, contextID, 5000)
-	return err
+	val, err := s.evaluate(ctx, fmt.Sprintf(`new Promise(function(r){wx.navigateBack({delta:%d,complete:r})})`, delta), true, contextID, 5000)
+	if err != nil {
+		return err
+	}
+	if errMsg := stringArg(objectMap(val), "errMsg", ""); strings.Contains(errMsg, ":fail") {
+		return fmt.Errorf("page webview navigateBack failed: %s", errMsg)
+	}
+	return nil
 }
 
 // screenshotNote attaches this capture's route and viewport: the screenshot
@@ -1475,7 +1513,9 @@ func httpTool(ctx context.Context, args map[string]any) (any, error) {
 	// The debug console must reach user-supplied endpoints, including local and
 	// dev endpoints with self-signed certificates. Verification stays off by design.
 	//nolint:gosec // G402: intentional, the request target is chosen by the operator.
-	client := &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: transport}
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1486,14 +1526,25 @@ func httpTool(ctx context.Context, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	truncated := false
 	if len(data) > 50000 {
+		truncated = true
 		data = data[:50000]
+		for i := 0; i < utf8.UTFMax && len(data) > 0 && !utf8.Valid(data); i++ {
+			data = data[:len(data)-1]
+		}
 	}
 	headers := map[string]string{}
 	for key, values := range resp.Header {
 		headers[key] = strings.Join(values, ", ")
 	}
-	return map[string]any{"status": resp.StatusCode, "headers": headers, "body": string(data), "elapsed_ms": time.Since(start).Milliseconds()}, nil
+	return map[string]any{
+		"status":     resp.StatusCode,
+		"headers":    headers,
+		"body":       strings.ToValidUTF8(string(data), "\uFFFD"),
+		"truncated":  truncated,
+		"elapsed_ms": time.Since(start).Milliseconds(),
+	}, nil
 }
 
 func readSkills(dir string) (any, error) {
@@ -1550,6 +1601,48 @@ func intArg(args map[string]any, key string, fallback int) int {
 		return int(value)
 	}
 	return fallback
+}
+
+func extractViewportSize(viewport map[string]any) (float64, float64) {
+	if viewport == nil {
+		return 0, 0
+	}
+	var layout map[string]any
+	for _, path := range [][]string{
+		{"result", "cssLayoutViewport"},
+		{"result", "layoutViewport"},
+		{"result", "css", "layoutViewport"},
+	} {
+		if m, ok := nested(viewport, path...).(map[string]any); ok && m != nil {
+			layout = m
+			break
+		}
+	}
+	width, _ := layout["clientWidth"].(float64)
+	height, _ := layout["clientHeight"].(float64)
+	// Only fall back to contentSize when no layoutViewport was reported at all:
+	// contentSize is the full scrollable document height and must not substitute
+	// for a visible viewport dimension.
+	if layout == nil {
+		for _, path := range [][]string{
+			{"result", "cssContentSize"},
+			{"result", "contentSize"},
+			{"result", "css", "contentSize"},
+		} {
+			if content, ok := nested(viewport, path...).(map[string]any); ok && content != nil {
+				if cw, ok := content["width"].(float64); ok && width == 0 {
+					width = cw
+				}
+				if ch, ok := content["height"].(float64); ok && height == 0 {
+					height = ch
+				}
+				if width > 0 && height > 0 {
+					break
+				}
+			}
+		}
+	}
+	return width, height
 }
 
 func nested(value any, keys ...string) any {
@@ -1613,6 +1706,31 @@ func jsLiteral(value string) string {
 // tree: the agent-facing tools promise to read decompiled sources, and the
 // audited package code itself is untrusted input that must not be able to
 // steer a file read outside that tree.
+func resolveExistingSymlinks(target string) string {
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		return resolved
+	}
+	// If target does not exist yet, resolve its deepest existing ancestor and
+	// re-join the remaining relative segments so junctions/symlinks along the
+	// prefix still cannot escape AllowedCodeRoot.
+	cur := target
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return target
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolvedParent, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolvedParent = filepath.Join(resolvedParent, tail[i])
+			}
+			return resolvedParent
+		}
+	}
+}
+
 func (s *Server) ensureWithinCodeRoot(path string) error {
 	root := s.deps.AllowedCodeRoot
 	if root == "" || path == "" {
@@ -1626,6 +1744,8 @@ func (s *Server) ensureWithinCodeRoot(path string) error {
 	if err != nil {
 		return fmt.Errorf("output root is not usable: %w", err)
 	}
+	abs = resolveExistingSymlinks(abs)
+	rootAbs = resolveExistingSymlinks(rootAbs)
 	rel, err := filepath.Rel(rootAbs, abs)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return errors.New("path must be within the decompiled output directory: " + root)
@@ -1714,16 +1834,15 @@ func shapeScanFindings(raw any) (findings []any, total int, truncated bool) {
 	return findings, total, truncated
 }
 
-// windowSnippet keeps scanSnippetWindow bytes on each side of the 1-based
-// match column, with ellipsis markers where content was cut. It trims back to
-// UTF-8 character boundaries the same way miniapp_read_file does, and falls
-// back to the head of an overlong snippet when no column is known.
+// windowSnippet keeps scanSnippetWindow runes on each side of the 1-based
+// match rune column, with ellipsis markers where content was cut.
 func windowSnippet(snippet string, column int) string {
-	if len(snippet) <= scanSnippetWindow*2 {
+	runes := []rune(snippet)
+	if len(runes) <= scanSnippetWindow*2 {
 		return snippet
 	}
 	center := column - 1
-	if center <= 0 || center > len(snippet) {
+	if center <= 0 || center > len(runes) {
 		center = 0
 	}
 	from := center - scanSnippetWindow
@@ -1731,17 +1850,14 @@ func windowSnippet(snippet string, column int) string {
 		from = 0
 	}
 	to := center + scanSnippetWindow
-	if to > len(snippet) {
-		to = len(snippet)
+	if to > len(runes) {
+		to = len(runes)
 	}
-	text := snippet[from:to]
-	for i := 0; i < utf8.UTFMax && len(text) > 0 && !utf8.ValidString(text); i++ {
-		text = text[:len(text)-1]
-	}
+	text := string(runes[from:to])
 	if from > 0 {
 		text = "…" + text
 	}
-	if to < len(snippet) {
+	if to < len(runes) {
 		text += "…"
 	}
 	return text

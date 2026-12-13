@@ -3,9 +3,9 @@ const { app, BrowserWindow } = require('electron')
 // 设置中文语言
 app.commandLine.appendSwitch('lang', 'zh-CN')
 
-// argv[2] 是 devtools://devtools/bundled/inspector.html?ws=127.0.0.1:<端口>
-const url = process.argv[2]
-if (!url || !url.startsWith('devtools://')) {
+// 查找 devtools://devtools/bundled/inspector.html?ws=127.0.0.1:<端口> 参数
+const url = process.argv.slice(1).find((arg) => typeof arg === 'string' && arg.startsWith('devtools://'))
+if (!url) {
   console.error('DevTools 地址无效')
   process.exit(1)
 }
@@ -20,11 +20,11 @@ app.whenReady().then(() => {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
+      sandbox: true,
     },
   })
 
-  win.loadURL(url)
+  void win.loadURL(url).catch(() => {})
   win.webContents.on('did-fail-load', (_event, _code, desc, failedURL) => {
     if (failedURL === url) win.setTitle(`DevTools 没有打开：${desc}`)
   })
@@ -32,13 +32,14 @@ app.whenReady().then(() => {
 
   // Cmd+R / Ctrl+R / F5 = 重新连接（重新加载 URL）
   win.webContents.on('before-input-event', (event, input) => {
-    if ((input.meta || input.control) && input.key === 'r') {
+    if (input.type !== 'keyDown') return
+    if ((input.meta || input.control) && input.key.toLowerCase() === 'r') {
       event.preventDefault()
-      win.loadURL(url)
+      void win.loadURL(url).catch(() => {})
     }
     if (input.key === 'F5') {
       event.preventDefault()
-      win.loadURL(url)
+      void win.loadURL(url).catch(() => {})
     }
   })
 

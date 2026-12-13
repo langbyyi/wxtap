@@ -195,3 +195,38 @@ func TestExportWithoutDialogFailsHonestly(t *testing.T) {
 		t.Fatal("无对话框必须报错")
 	}
 }
+
+func TestAssetsScanRejectsTraversalAppIDAndExportHonorsQuery(t *testing.T) {
+	base := t.TempDir()
+	store := NewConfigStore(base)
+	repo := openAuditFixture(t)
+	if _, err := traffic.Ingest(context.Background(), repo, []traffic.Record{
+		auditHookRecord("rec-1", time.Now(), "https://api.example.com/v1/admin"),
+		auditHookRecord("rec-2", time.Now(), "https://api.example.com/v1/public"),
+	}); err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	done := make(chan struct{}, 1)
+	service := NewAuditService(repo, nil, store, nil, nil, func(fn func()) {
+		fn()
+		done <- struct{}{}
+	})
+
+	if _, err := service.AssetsScan(AssetsScanParams{AppID: "../config"}); err == nil {
+		t.Fatal("AssetsScan must reject path-traversal appid")
+	}
+
+	if _, err := service.AssetsScan(AssetsScanParams{}); err != nil {
+		t.Fatalf("AssetsScan: %v", err)
+	}
+	<-done
+
+	exported, err := service.AssetsExport(AssetsExportParams{Format: "txt", Query: "admin"})
+	if err != nil || exported["ok"] != true {
+		t.Fatalf("AssetsExport: %#v (%v)", exported, err)
+	}
+	content, _ := exported["content"].(string)
+	if !strings.Contains(content, "/v1/admin") || strings.Contains(content, "/v1/public") {
+		t.Fatalf("AssetsExport ignored Query filter: %q", content)
+	}
+}

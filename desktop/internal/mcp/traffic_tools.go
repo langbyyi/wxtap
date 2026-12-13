@@ -193,16 +193,17 @@ func (s *Server) bodyPreview(ctx context.Context, id string, part string, max in
 	if !utf8.Valid(body) {
 		return map[string]any{"binary": true, "bytes": len(body)}
 	}
+	rawLen := len(body)
 	if redacted {
 		body, _ = redactBody(body)
 	}
 	if len(body) <= max {
-		return map[string]any{"text": string(body), "bytes": len(body), "truncated": false, "redacted": redacted}
+		return map[string]any{"text": string(body), "bytes": rawLen, "truncated": false, "redacted": redacted}
 	}
 	// 按字节截断会劈开多字节字符；退到 UTF-8 边界，与 miniapp_read_file 同法。
 	text := string(body[:max])
 	for i := 0; i < 4 && !utf8.ValidString(text); i++ {
 		text = text[:len(text)-1]
 	}
-	return map[string]any{"text": text, "bytes": len(body), "truncated": true, "redacted": redacted}
+	return map[string]any{"text": text, "bytes": rawLen, "truncated": true, "redacted": redacted}
 }

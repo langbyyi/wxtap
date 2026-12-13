@@ -12,6 +12,10 @@ const error = ref('');
 const working = ref(false);
 const refreshing = ref(false);
 const command = ref('');
+const portValid = computed(() => {
+  const targetPort = Number(port.value);
+  return Number.isInteger(targetPort) && targetPort >= 1024 && targetPort <= 65535;
+});
 
 // 三种接入方式（stdio / Streamable HTTP / SSE）的端点都只由端口决定，不看服务有
 // 没有在跑：配置片段本来就是这么算的，地址跟着一样算，页面才不会在点过「启动服
@@ -34,10 +38,17 @@ async function refresh() {
   } catch (reason) { error.value = messageOf(reason); } finally { refreshing.value = false; }
 }
 async function start() {
+  const targetPort = Number(port.value);
+  if (!Number.isInteger(targetPort) || targetPort < 1024 || targetPort > 65535) {
+    error.value = '服务端口需为 1024-65535 的整数';
+    notify(error.value, 'error');
+    return;
+  }
   working.value = true; error.value = '';
   try {
-    const result = await backend.call<{ ok?: boolean }>('mcp.start', { port: port.value });
+    const result = await backend.call<{ ok?: boolean; port?: number }>('mcp.start', { port: targetPort });
     if (!result.ok) throw new Error('MCP 服务启动失败');
+    if (typeof result.port === 'number' && result.port > 0) port.value = result.port;
     running.value = true;
     notify('MCP 服务已启动', 'success');
   } catch (reason) {
@@ -161,13 +172,14 @@ onBeforeUnmount(() => {
         <div class="panel-body stack">
           <label class="field mcp-port-field" for="mcp-port">
             <span>服务端口</span>
-            <input id="mcp-port" data-testid="mcp-port" v-model.number="port" type="number" min="1024" max="65535" :disabled="running || working">
+            <input id="mcp-port" data-testid="mcp-port" v-model.number="port" type="number" min="1024" max="65535" :aria-invalid="!portValid" :disabled="running || working">
           </label>
           <div class="actions">
             <StateToggle
               test-id="mcp-toggle"
               :active="running"
               :pending="working ? (running ? 'stop' : 'start') : ''"
+              :disabled="!running && !portValid"
               start-label="启动服务"
               stop-label="停止服务"
               @start="start"

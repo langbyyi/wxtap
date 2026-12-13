@@ -217,8 +217,11 @@ func ReadCodeFile(path string) CodeFile {
 			Kind:     "binary",
 		}
 	}
-	content := string(data)
 	truncated := info.Size() > codeReadLimit
+	if truncated {
+		data = trimIncompleteTrailingUTF8(data)
+	}
+	content := string(data)
 	if truncated {
 		content += fmt.Sprintf("\n\n... 文件过大，已截断显示（%d bytes）", info.Size())
 	}
@@ -227,6 +230,13 @@ func ReadCodeFile(path string) CodeFile {
 		language = mapped
 	}
 	return CodeFile{Content: content, Size: info.Size(), Language: language, Truncated: truncated, Kind: "text"}
+}
+
+func trimIncompleteTrailingUTF8(data []byte) []byte {
+	for i := 0; i < utf8.UTFMax && len(data) > 0 && !utf8.Valid(data); i++ {
+		data = data[:len(data)-1]
+	}
+	return data
 }
 
 // readCodeImage inlines an image as a data URL, which is all the viewer's

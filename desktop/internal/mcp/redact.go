@@ -24,9 +24,14 @@ var sensitiveKeyFragments = []string{
 // URL query）靠它们兜底。手机号带数字边界；证件以整段 run 校验——它以 X 结尾，
 // 单字符后向边界拦不住更长的数字串被劈出假命中。
 var (
-	phonePattern    = regexp.MustCompile(`(^|[^\d])(1[3-9]\d{9})([^\d]|$)`)
-	digitRunPattern = regexp.MustCompile(`[\dXx]+`)
-	idShapePattern  = regexp.MustCompile(`^\d{17}[\dXx]$`)
+	phonePattern            = regexp.MustCompile(`(^|[^\d])(1[3-9]\d{9})([^\d]|$)`)
+	digitRunPattern         = regexp.MustCompile(`[\dXx]+`)
+	idShapePattern          = regexp.MustCompile(`^\d{17}[\dXx]$`)
+	jsonKeyStringPattern    = regexp.MustCompile(`"([^"\\]+)"(\s*:\s*)"((?:\\.|[^"\\])*)"`)
+	escapedJSONKeyStringPat = regexp.MustCompile(`\\"([^"\\]+)\\"(\s*:\s*)\\"((?:\\\\|\\[^"\\]|[^"\\])*)\\"`)
+	queryParamPattern       = regexp.MustCompile(`([?&#]|^|\s)([A-Za-z0-9_.-]+)=([^&#\s"'\\]+)`)
+	bearerTokenPattern      = regexp.MustCompile(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	jwtTokenPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 )
 
 const (
@@ -48,7 +53,13 @@ func redactAny(value any) any {
 
 func (w *redaction) value(value any, depth int) any {
 	if depth > redactMaxDepth || w.nodes > redactMaxNodes {
-		return value
+		switch value.(type) {
+		case map[string]any, []any, string:
+			w.changes++
+			return "<redacted: limit exceeded>"
+		default:
+			return value
+		}
 	}
 	w.nodes++
 	switch typed := value.(type) {
@@ -109,8 +120,11 @@ func (w *redaction) maskScalar(value any) any {
 }
 
 // maskString keeps two edge runes so an agent can still tell two different
-// tokens apart; short values collapse entirely.
+// tokens apart; short non-empty values collapse entirely, empty stays empty.
 func maskString(value string) string {
+	if value == "" {
+		return ""
+	}
 	runes := []rune(value)
 	if len(runes) <= 6 {
 		return "***"
@@ -118,10 +132,73 @@ func maskString(value string) string {
 	return string(runes[:2]) + "…" + string(runes[len(runes)-2:])
 }
 
-// redactString masks identity-shaped substrings in free text (URLs, bodies,
-// rendered command lines).
+// redactString masks identity-shaped substrings, URL/form sensitive parameters,
+// bearer/JWT tokens, and inline sensitive JSON key/value fragments in free text
+// (URLs, truncated JSON bodies, rendered command lines).
 func redactString(value string) string {
-	value = phonePattern.ReplaceAllString(value, "${1}<phone>${3}")
+	return redactStringWithDepth(value, 0)
+}
+
+func redactStringWithDepth(value string, depth int) string {
+	value = jsonKeyStringPattern.ReplaceAllStringFunc(value, func(match string) string {
+		parts := jsonKeyStringPattern.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		var unescaped string
+		if json.Unmarshal([]byte(`"`+parts[3]+`"`), &unescaped) == nil {
+			if sensitiveKey(parts[1]) {
+				encoded, err := json.Marshal(maskString(unescaped))
+				if err == nil {
+					return `"` + parts[1] + `"` + parts[2] + string(encoded)
+				}
+			} else if depth < 2 {
+				inner := redactStringWithDepth(unescaped, depth+1)
+				if inner != unescaped {
+					encoded, err := json.Marshal(inner)
+					if err == nil {
+						return `"` + parts[1] + `"` + parts[2] + string(encoded)
+					}
+				}
+			}
+			return match
+		}
+		if sensitiveKey(parts[1]) {
+			raw := strings.TrimRight(parts[3], `\`)
+			return `"` + parts[1] + `"` + parts[2] + `"` + maskString(raw) + `"`
+		}
+		return match
+	})
+	value = escapedJSONKeyStringPat.ReplaceAllStringFunc(value, func(match string) string {
+		parts := escapedJSONKeyStringPat.FindStringSubmatch(match)
+		if len(parts) == 4 && sensitiveKey(parts[1]) {
+			raw := strings.TrimRight(parts[3], `\`)
+			return `\"` + parts[1] + `\"` + parts[2] + `\"` + maskString(raw) + `\"`
+		}
+		return match
+	})
+	value = bearerTokenPattern.ReplaceAllStringFunc(value, func(match string) string {
+		parts := bearerTokenPattern.FindStringSubmatch(match)
+		if len(parts) == 3 {
+			return parts[1] + maskString(parts[2])
+		}
+		return match
+	})
+	value = jwtTokenPattern.ReplaceAllStringFunc(value, maskString)
+	value = queryParamPattern.ReplaceAllStringFunc(value, func(match string) string {
+		parts := queryParamPattern.FindStringSubmatch(match)
+		if len(parts) == 4 && sensitiveKey(parts[2]) {
+			return parts[1] + parts[2] + "=" + maskString(parts[3])
+		}
+		return match
+	})
+	for {
+		next := phonePattern.ReplaceAllString(value, "${1}<phone>${3}")
+		if next == value {
+			break
+		}
+		value = next
+	}
 	return digitRunPattern.ReplaceAllStringFunc(value, func(run string) string {
 		if idShapePattern.MatchString(run) {
 			return "<id>"
@@ -130,10 +207,9 @@ func redactString(value string) string {
 	})
 }
 
-// curlHeaderPattern matches one `-H 'Name: value'` (bash) or `-H "Name: value"`
-// (cmd) token in a rendered curl line. Values with embedded quotes break the
-// match and pass through unmasked — accepted, header values rarely carry them.
-var curlHeaderPattern = regexp.MustCompile(`-H (?:'([^:]+): (.*?)'|"([^:]+): (.*?)")`)
+// curlHeaderPattern matches one `-H 'Name: value'` (bash, including '\” escapes)
+// or `-H "Name: value"` (cmd, including \" escapes) token in a rendered curl line.
+var curlHeaderPattern = regexp.MustCompile(`-H (?:'([^:']+): ((?:[^']|'\\'')*)'|"([^"\\:]+): ((?:\\.|[^"\\])*)")`)
 
 // redactCurl masks the sensitive header values of a rendered curl line and
 // runs the identity rules over the rest (URL query, --data-raw body).
@@ -142,12 +218,20 @@ func redactCurl(line string) string {
 		parts := curlHeaderPattern.FindStringSubmatch(match)
 		name := parts[1]
 		value := parts[2]
+		quote := "'"
 		if name == "" {
-			name, value = parts[3], parts[4]
+			name, value, quote = parts[3], parts[4], `"`
 		}
 		if sensitiveKey(name) {
 			w := &redaction{}
-			return match[:len(match)-len(value)-1] + w.mask(value) + match[len(match)-1:]
+			if quote == "'" {
+				unescaped := strings.ReplaceAll(value, `'\''`, `'`)
+				masked := strings.ReplaceAll(w.mask(unescaped), `'`, `'\''`)
+				return "-H '" + name + ": " + masked + "'"
+			}
+			unescaped := strings.NewReplacer(`\"`, `"`, `\\`, `\`).Replace(value)
+			masked := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(w.mask(unescaped))
+			return `-H "` + name + ": " + masked + `"`
 		}
 		return match
 	})

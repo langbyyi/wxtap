@@ -458,10 +458,14 @@ func (c *Client) CodeFormat(ctx context.Context, content, language string) (stri
 // Shutdown terminates the Core process and the RPC connection.
 func (c *Client) Shutdown() {
 	c.once.Do(func() {
-		_ = c.rpc.Close()
+		// Kill the child process before closing RPC stdin: if a concurrent call is
+		// blocked in stdin.Write on a full OS pipe buffer while holding writeMu,
+		// terminating the process closes the pipe's read end so both Write and
+		// teardown's stdin.Close return promptly instead of wedging closeOnce.
 		if c.cmd.Process != nil {
 			_ = c.cmd.Process.Kill()
 		}
+		_ = c.rpc.Close()
 		<-c.exited
 	})
 }

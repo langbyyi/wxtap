@@ -55,8 +55,27 @@
     origApis: {},
     autoScanTimer: null,
     bridgeHooked: false,
-    bridgeTarget: null
+    bridgeTarget: null,
+    active: false,
+    replaySeq: 0,
+    replayingCount: 0
   };
+
+  var TASK_APIS = {
+    request: 1,
+    uploadFile: 1,
+    downloadFile: 1,
+    connectSocket: 1
+  };
+
+  function shallowCopy(src) {
+    var dst = {};
+    if (!src || typeof src !== 'object') return dst;
+    for (var k in src) {
+      if (Object.prototype.hasOwnProperty.call(src, k)) dst[k] = src[k];
+    }
+    return dst;
+  }
 
   function pushRecord(record) {
     hookState.seq += 1;
@@ -252,6 +271,7 @@
     if (frames.length === 0) {
       return { ok: false, reason: 'no frames with wx found' };
     }
+    hookState.active = true;
     var hookedCount = 0;
 
     for (var fi = 0; fi < frames.length; fi++) {
@@ -261,33 +281,46 @@
       if (wx._wxApiCoreHookInstalled) continue;
       wx._wxApiCoreHookInstalled = true;
       var appId = getAppIdFromFrame(f);
-      hookState.hookedFrames.push({ frame: f, appId: appId });
+      var frameEntry = { frame: f, appId: appId, origApis: {}, wrappers: {}, active: true };
+      hookState.hookedFrames.push(frameEntry);
 
       for (var ai = 0; ai < apiList.length; ai++) {
-        (function(api) {
-          var orig = wx[api.name];
+        (function(api, fe, frameWx, frameAppId) {
+          var orig = frameWx[api.name];
           if (!orig || typeof orig !== 'function') return;
+          fe.origApis[api.name] = orig;
           if (!hookState.origApis[api.name]) hookState.origApis[api.name] = orig;
 
+          var wrapped;
           if (api.name.indexOf('Sync') !== -1) {
-            wx[api.name] = function() {
+            wrapped = function() {
+              if (!hookState.active || !fe.active) return orig.apply(frameWx, arguments);
               var args = Array.prototype.slice.call(arguments);
-              var callData = args.length > 0 ? safeClone(args[0]) : {};
+              var callData = args.length === 0
+                ? {}
+                : (args.length === 1
+                  ? safeClone(args[0])
+                  : (args.length === 2
+                    ? { key: safeClone(args[0]), data: safeClone(args[1]) }
+                    : args.map(function(a) { return safeClone(a); })));
               try {
-                var ret = orig.apply(wx, arguments);
-                record(api.type, api.name, appId, callData, safeClone(ret), 'success');
+                var ret = orig.apply(frameWx, arguments);
+                record(api.type, api.name, frameAppId, callData, safeClone(ret), 'success');
                 return ret;
               } catch (e) {
-                record(api.type, api.name, appId, callData, null, 'fail', e.message || String(e));
+                record(api.type, api.name, frameAppId, callData, null, 'fail', e.message || String(e));
                 throw e;
               }
             };
+            fe.wrappers[api.name] = wrapped;
+            frameWx[api.name] = wrapped;
             hookedCount++;
             return;
           }
 
-          wx[api.name] = function(options) {
-            options = options || {};
+          wrapped = function(rawOptions) {
+            if (!hookState.active || !fe.active) return orig.apply(frameWx, arguments);
+            var options = rawOptions || {};
             var callData = {};
             var callName = api.name;
 
@@ -308,23 +341,45 @@
               }
             }
 
-            var seq = record(api.type, callName, appId, callData, null, 'pending');
-            var origSuccess = options.success;
-            var origFail = options.fail;
-            if (origSuccess) {
-              options.success = function(res) {
+            var seq = record(api.type, callName, frameAppId, callData, null, 'pending');
+            var origSuccess = typeof options.success === 'function' ? options.success : null;
+            var origFail = typeof options.fail === 'function' ? options.fail : null;
+            var origComplete = typeof options.complete === 'function' ? options.complete : null;
+            var hasCb = !!(origSuccess || origFail || origComplete);
+
+            // Task-returning APIs (request/uploadFile/downloadFile/connectSocket)
+            // never return a Promise, so always wrap callbacks on a shallow copy
+            // to guarantee settlement even when the caller omitted fail or only
+            // passed complete. For Promise-capable APIs without callbacks, pass
+            // rawOptions untouched so WeChat returns a Promise.
+            var passArg = rawOptions;
+            if (hasCb || TASK_APIS[api.name]) {
+              var callOpts = shallowCopy(options);
+              callOpts.success = function(res) {
                 settleBySeq(seq, 'success', safeClone(res), undefined);
-                origSuccess(res);
+                if (origSuccess) origSuccess.call(this, res);
               };
-            }
-            if (origFail) {
-              options.fail = function(err) {
+              callOpts.fail = function(err) {
                 settleBySeq(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
-                origFail(err);
+                if (origFail) origFail.call(this, err);
               };
+              if (origComplete || !origSuccess || !origFail) {
+                callOpts.complete = function(res) {
+                  var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
+                  if (/:fail/i.test(errMsg)) {
+                    settleIfPending(seq, 'fail', undefined, errMsg);
+                  } else {
+                    settleIfPending(seq, 'success', safeClone(res), undefined);
+                  }
+                  if (origComplete) origComplete.call(this, res);
+                };
+              }
+              passArg = callOpts;
             }
 
-            var ret = orig.call(wx, options);
+            var ret = (hasCb || TASK_APIS[api.name])
+              ? orig.apply(frameWx, [passArg].concat(Array.prototype.slice.call(arguments, 1)))
+              : orig.apply(frameWx, arguments);
             if (ret && typeof ret.then === 'function') {
               ret.then(function(res) {
                 settleIfPending(seq, 'success', safeClone(res), undefined);
@@ -334,8 +389,10 @@
             }
             return ret;
           };
+          fe.wrappers[api.name] = wrapped;
+          frameWx[api.name] = wrapped;
           hookedCount++;
-        })(apiList[ai]);
+        })(apiList[ai], frameEntry, wx, appId);
       }
     }
 
@@ -367,13 +424,13 @@
     var entry = findEntry(seq);
     if (!entry) return; // already evicted; nothing to settle
     var r = entry.record;
-    // A record settles once: a repeat settle (success callback plus promise
-    // resolution) must not append a second update frame for the same rid.
-    var changed = r.status !== status;
+    // A record settles strictly once: a repeat settle (success callback plus
+    // complete/promise resolution) must not overwrite or append a second frame.
+    if (r.status !== 'pending') return;
     if (result !== undefined) r.result = result;
     if (error !== undefined) r.error = error;
     r.status = status;
-    if (changed) pushUpdate(r);
+    pushUpdate(r);
   }
 
   function settleIfPending(seq, status, result, error) {
@@ -390,29 +447,42 @@
   }
 
   function uninstall() {
+    hookState.active = false;
     if (hookState.autoScanTimer) {
       clearInterval(hookState.autoScanTimer);
       hookState.autoScanTimer = null;
     }
     for (var fi = 0; fi < hookState.hookedFrames.length; fi++) {
-      var f = hookState.hookedFrames[fi].frame;
+      var fe = hookState.hookedFrames[fi];
+      fe.active = false;
+      var f = fe.frame;
       try {
         if (!f.wx) continue;
-        for (var name in hookState.origApis) {
-          try { f.wx[name] = hookState.origApis[name]; } catch (e) {}
+        for (var name in fe.origApis) {
+          try {
+            // Only overwrite if no outer wrapper (e.g. redirect guard) was
+            // stacked on top since install; otherwise `!hookState.active`
+            // makes our wrapper pass straight through to `orig`.
+            if (!fe.wrappers[name] || f.wx[name] === fe.wrappers[name]) {
+              f.wx[name] = fe.origApis[name];
+            }
+          } catch (e) {}
         }
         delete f.wx._wxApiCoreHookInstalled;
       } catch (e) {}
     }
     hookState.hookedFrames = [];
     hookState.origApis = {};
-    // Restore the bridge wrapper too: leaving it installed kept capturing
-    // into the buffer after wxapi.stop, and the next start re-drained those
-    // stopped-period records as fresh traffic.
+    // Restore the bridge wrapper without clobbering an outer wrapper (e.g.
+    // cloudAudit) installed on top of ours.
     if (hookState.bridgeTarget) {
+      var bt = hookState.bridgeTarget;
+      bt.active = false;
       try {
-        hookState.bridgeTarget.bridge.invoke = hookState.bridgeTarget.origInvoke;
-        delete hookState.bridgeTarget.bridge._wxApiCoreBridgeHooked;
+        delete bt.bridge._wxApiCoreBridgeHooked;
+        if (bt.bridge.invoke === bt.wrappedInvoke) {
+          bt.bridge.invoke = bt.origInvoke;
+        }
       } catch (e) {}
       hookState.bridgeTarget = null;
       hookState.bridgeHooked = false;
@@ -421,42 +491,79 @@
 
   function replay(apiName, options) {
     var frames = findAllFrames();
+    var targetFrame = null;
     var wx = null;
     for (var i = 0; i < frames.length; i++) {
-      try { if (frames[i].wx) { wx = frames[i].wx; break; } } catch (e) {}
+      try { if (frames[i].wx) { targetFrame = frames[i]; wx = frames[i].wx; break; } } catch (e) {}
     }
     if (!wx) {
       window._wxApiReplayDone = JSON.stringify({ ok: false, error: 'wx not found' });
       return;
     }
 
-    var fn = hookState.origApis[apiName] || wx[apiName];
+    var frameOrig = null;
+    for (var hi = 0; hi < hookState.hookedFrames.length; hi++) {
+      if (hookState.hookedFrames[hi].frame === targetFrame) {
+        frameOrig = hookState.hookedFrames[hi].origApis[apiName];
+        break;
+      }
+    }
+    var fn = frameOrig || hookState.origApis[apiName] || wx[apiName];
     if (!fn || typeof fn !== 'function') {
       window._wxApiReplayDone = JSON.stringify({ ok: false, error: apiName + ' not available' });
       return;
     }
 
+    var currentSeq = ++hookState.replaySeq;
     window._wxApiReplayDone = null;
+
+    if (apiName.length > 4 && apiName.slice(-4) === 'Sync') {
+      hookState.replayingCount++;
+      try {
+        var syncRet;
+        if (apiName === 'setStorageSync' && options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'key')) {
+          syncRet = fn.call(wx, options.key, options.data);
+        } else if ((apiName === 'getStorageSync' || apiName === 'removeStorageSync') && options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'key')) {
+          syncRet = fn.call(wx, options.key);
+        } else if (options && typeof options === 'object' && Object.keys(options).length === 0 && (apiName === 'getSystemInfoSync' || apiName === 'getStorageInfoSync' || apiName === 'getAccountInfoSync')) {
+          syncRet = fn.call(wx);
+        } else {
+          syncRet = options === undefined ? fn.call(wx) : fn.call(wx, options);
+        }
+        window._wxApiReplayDone = JSON.stringify({ ok: true, status: 'success', result: safeClone(syncRet) });
+      } catch (e) {
+        window._wxApiReplayDone = JSON.stringify({ ok: true, status: 'fail', error: e ? (e.message || String(e)) : 'unknown' });
+      } finally {
+        hookState.replayingCount--;
+      }
+      return;
+    }
+
     var opts;
     try { opts = JSON.parse(JSON.stringify(options || {})); } catch (e) { opts = {}; }
     opts.success = function(res) {
+      if (hookState.replaySeq !== currentSeq) return;
       try { window._wxApiReplayDone = JSON.stringify({ ok: true, status: 'success', result: JSON.parse(JSON.stringify(res)) }); }
       catch (e) { window._wxApiReplayDone = JSON.stringify({ ok: true, status: 'success', result: String(res) }); }
     };
     opts.fail = function(err) {
+      if (hookState.replaySeq !== currentSeq) return;
       window._wxApiReplayDone = JSON.stringify({ ok: true, status: 'fail', error: err ? (err.errMsg || JSON.stringify(err)) : 'unknown' });
     };
     opts.complete = function() {
       setTimeout(function() {
-        if (!window._wxApiReplayDone) {
+        if (hookState.replaySeq === currentSeq && !window._wxApiReplayDone) {
           window._wxApiReplayDone = JSON.stringify({ ok: true, status: 'complete', result: 'completed without success/fail' });
         }
       }, 100);
     };
+    hookState.replayingCount++;
     try {
       fn.call(wx, opts);
     } catch (e) {
       window._wxApiReplayDone = JSON.stringify({ ok: false, status: 'fail', error: e.message || String(e) });
+    } finally {
+      hookState.replayingCount--;
     }
   }
 
@@ -479,10 +586,16 @@
       var info = typeof wx !== 'undefined' && wx.getAccountInfoSync && wx.getAccountInfoSync();
       if (info && info.miniProgram) appId = info.miniProgram.appId || '';
     } catch (e) {}
-    hookState.bridgeTarget = { bridge: bridge, origInvoke: origInvoke };
-
-    bridge.invoke = function(method, params, callback) {
-      if (method === 'operateWXData' || method === 'operateCloudFunction') {
+    if (!appId) {
+      var allFrames = findAllFrames();
+      for (var af = 0; af < allFrames.length; af++) {
+        appId = getAppIdFromFrame(allFrames[af]);
+        if (appId) break;
+      }
+    }
+    var target = { bridge: bridge, origInvoke: origInvoke, wrappedInvoke: null, active: true };
+    var wrappedInvoke = function(method, params, callback) {
+      if (!target.active || !hookState.active || hookState.replayingCount > 0 || method === 'operateWXData' || method === 'operateCloudFunction') {
         return origInvoke.call(bridge, method, params, callback);
       }
       var callData = safeClone(params || {});
@@ -498,6 +611,9 @@
       };
       return origInvoke.call(bridge, method, params, wrappedCb);
     };
+    target.wrappedInvoke = wrappedInvoke;
+    hookState.bridgeTarget = target;
+    bridge.invoke = wrappedInvoke;
     hookState.bridgeHooked = true;
   }
 

@@ -28,7 +28,9 @@ package wxopen
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,11 +169,23 @@ func (c *Client) baseURL(group string) string {
 	return "https://api.weixin.qq.com"
 }
 
+func tokenCacheKey(mode, accessKey, secretKey string) string {
+	sum := sha256.Sum256([]byte(secretKey))
+	return mode + "\x00" + accessKey + "\x00" + hex.EncodeToString(sum[:])
+}
+
+func (c *Client) invalidateToken(mode, accessKey, secretKey string) {
+	key := tokenCacheKey(mode, accessKey, secretKey)
+	c.mu.Lock()
+	delete(c.cache, key)
+	c.mu.Unlock()
+}
+
 // Token returns a cached token when one is still valid, otherwise resolves a
 // fresh one. The cache is in memory only and keyed by credential identity, so
-// switching accounts never reuses another account's token.
+// switching accounts or secrets never reuses another credential's token.
 func (c *Client) tokenFor(ctx context.Context, mode, accessKey, secretKey string) (string, error) {
-	key := mode + "\x00" + accessKey
+	key := tokenCacheKey(mode, accessKey, secretKey)
 	c.mu.Lock()
 	if entry, ok := c.cache[key]; ok && c.now().Before(entry.expiresAt) {
 		c.mu.Unlock()
@@ -216,28 +230,59 @@ func (c *Client) Call(ctx context.Context, request Request) (Result, error) {
 		return Result{}, fmt.Errorf("请先填写凭据")
 	}
 
+	var bodyPayload string
+	var extraQuery url.Values
+	if endpoint.JSON {
+		var err error
+		bodyPayload, err = jsonBody(endpoint, request.Params)
+		if err != nil {
+			return Result{}, err
+		}
+	} else {
+		var err error
+		extraQuery, err = buildQueryParams(endpoint, request.Params)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+
 	token, err := c.tokenFor(ctx, mode, request.AccessKey, request.SecretKey)
 	if err != nil {
 		return Result{}, err
 	}
 
+	result, err := c.doCall(ctx, endpoint, token, bodyPayload, extraQuery)
+	if err != nil {
+		return Result{}, err
+	}
+	// If WeChat invalidated the cached access_token server-side (40001 / 40014 /
+	// 42001), drop the cache entry and retry once with a fresh token.
+	if result.ErrCode == 40001 || result.ErrCode == 40014 || result.ErrCode == 42001 {
+		c.invalidateToken(mode, request.AccessKey, request.SecretKey)
+		freshToken, tokenErr := c.tokenFor(ctx, mode, request.AccessKey, request.SecretKey)
+		if tokenErr == nil && freshToken != "" && freshToken != token {
+			if retried, retryErr := c.doCall(ctx, endpoint, freshToken, bodyPayload, extraQuery); retryErr == nil {
+				return retried, nil
+			}
+		}
+	}
+	return result, nil
+}
+
+func (c *Client) doCall(ctx context.Context, endpoint Endpoint, token string, bodyPayload string, extraQuery url.Values) (Result, error) {
 	base := c.baseURL(endpoint.Group)
 	realQuery := url.Values{"access_token": {token}}
+	for key, values := range extraQuery {
+		if key == "access_token" {
+			continue
+		}
+		realQuery[key] = values
+	}
 	var bodyReader io.Reader
 	requestBody := ""
 	if endpoint.JSON {
-		payload, err := jsonBody(endpoint, request.Params)
-		if err != nil {
-			return Result{}, err
-		}
-		requestBody = payload
-		bodyReader = strings.NewReader(payload)
-	} else {
-		for id, value := range request.Params {
-			if trimmed := strings.TrimSpace(value); trimmed != "" {
-				realQuery.Set(id, trimmed)
-			}
-		}
+		requestBody = bodyPayload
+		bodyReader = strings.NewReader(bodyPayload)
 	}
 	realURL := base + endpoint.Path + "?" + realQuery.Encode()
 
@@ -343,11 +388,49 @@ func jsonBody(endpoint Endpoint, params map[string]string) (string, error) {
 			}
 		}
 	}
+	if endpoint.ID == "oa-qrcode-create" {
+		if sceneStr, ok := payload["scene_str"]; ok {
+			delete(payload, "scene_str")
+			payload["action_info"] = map[string]any{
+				"scene": map[string]any{"scene_str": sceneStr},
+			}
+		}
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 	return string(encoded), nil
+}
+
+func buildQueryParams(endpoint Endpoint, params map[string]string) (url.Values, error) {
+	query := url.Values{}
+	declared := make(map[string]bool, len(endpoint.Params))
+	for _, param := range endpoint.Params {
+		declared[param.ID] = true
+		raw := strings.TrimSpace(params[param.ID])
+		if raw == "" {
+			if param.Default != "" {
+				raw = param.Default
+			} else if param.Required {
+				return nil, fmt.Errorf("%s 不能为空", param.Label)
+			} else {
+				continue
+			}
+		}
+		if param.ID != "access_token" {
+			query.Set(param.ID, raw)
+		}
+	}
+	for id, value := range params {
+		if declared[id] || id == "access_token" {
+			continue
+		}
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			query.Set(id, trimmed)
+		}
+	}
+	return query, nil
 }
 
 // headerMap flattens the headers worth showing in a packet view: multiple

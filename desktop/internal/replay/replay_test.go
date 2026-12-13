@@ -2,6 +2,7 @@ package replay
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -434,5 +435,48 @@ func TestBuildCurlOfParsedRecordIsQuoted(t *testing.T) {
 	}
 	if !strings.Contains(bash, "--data-raw") || !strings.Contains(cmd, "--data-raw") {
 		t.Fatalf("body missing from curl lines: %q / %q", bash, cmd)
+	}
+}
+
+func TestParseRecordRejectsShellInjectionMethodAndSendInflatesGzip(t *testing.T) {
+	_, err := ParseRecord(traffic.Record{
+		RequestBody: []byte(`{"url":"https://api.example.com/v1","method":"POST; id"}`),
+	})
+	if err == nil {
+		t.Fatal("ParseRecord accepted method containing spaces/semicolons")
+	}
+
+	// Direct Target construction also quotes unusual methods (uppercased by BuildCurl).
+	bash, cmd := (Target{URL: "https://x.y/", Method: "POST; id"}).BuildCurl()
+	if !strings.Contains(bash, "'POST; ID'") {
+		t.Fatalf("bash did not quote non-token method: %s", bash)
+	}
+	if !strings.Contains(cmd, `"POST; ID"`) {
+		t.Fatalf("cmd did not quote non-token method: %s", cmd)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, _ = gz.Write([]byte(`{"inflated":true}`))
+		_ = gz.Close()
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer server.Close()
+
+	client, err := NewClient("", 5*time.Second, 1024)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	res := client.Send(context.Background(), Target{
+		URL:     server.URL,
+		Method:  "GET",
+		Headers: map[string]string{"Accept-Encoding": "gzip"},
+	})
+	if res.Err != "" || string(res.Body) != `{"inflated":true}` {
+		t.Fatalf("expected gunzipped body, got body=%q err=%q", res.Body, res.Err)
 	}
 }

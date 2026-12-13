@@ -241,15 +241,23 @@ describe("hooks/nav.js page configuration", () => {
     expect(failed.err).toContain("reLaunch/redirectTo");
   });
 
-  it("routes redirectTo through the original method while the guard is on", async () => {
-    const { nav, calls } = runNav({ pages: ["pages/a"] });
+  it("routes redirectTo and refreshPage through the original method while the guard is on", async () => {
+    const { nav, calls } = runNav(
+      { pages: ["pages/a", "pages/detail"] },
+      { stack: [{ route: "pages/detail", options: { q: "a&b=1" } }] },
+    );
     const guard = nav as unknown as { enableRedirectGuard(): { ok: boolean } };
-    const navApi = nav as unknown as { redirectTo(route: string): Promise<NavOutcome> };
+    const navApi = nav as unknown as {
+      redirectTo(route: string): Promise<NavOutcome>;
+      refreshPage(): Promise<NavOutcome>;
+    };
     guard.enableRedirectGuard();
 
-    // 防跳转只拦页面自己的调用：我们自己的导航走原始方法，不该被拦掉。
+    // 防跳转只拦页面自己的调用：我们自己的导航和刷新走原始方法，不该被自己拦掉。
     await expect(navApi.redirectTo("pages/b")).resolves.toMatchObject({ ok: true });
-    expect(calls).toEqual(["redirectTo:/pages/b"]);
+    await expect(navApi.refreshPage()).resolves.toMatchObject({ ok: true, route: "pages/detail" });
+    expect(nav.getBlockedRedirects()).toEqual([]);
+    expect(calls).toEqual(["redirectTo:/pages/b", "reLaunch:/pages/detail?q=a%26b%3D1"]);
   });
 
   it("navigates back with the default delta", async () => {
@@ -313,5 +321,26 @@ describe("hooks/nav.js page configuration", () => {
 
     expect(nav.isRedirectGuardOn()).toBe(false);
     expect(nav.getBlockedRedirects()).toEqual([]);
+  });
+
+  it("returns a settled Promise from redirect guard in Promise mode and strips tabBar query/subpackage slashes", async () => {
+    const { nav, wx, calls } = runNav({
+      pages: ["pages/index"],
+      subPackages: [{ root: "/pkgA/", pages: ["/pages/detail"] }],
+      tabBar: { list: [{ pagePath: "pages/index" }] },
+    });
+    expect((nav as unknown as { allPages: string[] }).allPages).toContain("pkgA/pages/detail");
+    expect((nav as unknown as { allPages: string[] }).allPages).not.toContain("/pkgA///pages/detail");
+
+    const navApi = nav as unknown as { goTo(url: string): Promise<NavOutcome> };
+    await expect(navApi.goTo("/pages/index?from=share")).resolves.toMatchObject({ ok: true });
+    expect(calls).toEqual(["switchTab:/pages/index"]);
+
+    const guard = nav as unknown as { enableRedirectGuard(): { ok: boolean } };
+    guard.enableRedirectGuard();
+    const ret = (wx.redirectTo as unknown as (options: { url: string }) => Promise<{ errMsg: string }>)({
+      url: "/pages/login",
+    });
+    await expect(ret).resolves.toEqual({ errMsg: "redirectTo:ok" });
   });
 });

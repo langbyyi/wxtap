@@ -69,10 +69,11 @@ func (a *App) registerAuditHandlers(r *ipc.Router) {
 // can drain them.
 func (a *App) newAuditService() *ipc.AuditService {
 	dialog := func(defaultName string, pattern string) (string, bool, error) {
-		if a.wailsContext() == nil {
+		wctx := a.wailsContext()
+		if wctx == nil {
 			return "", false, errors.New("当前环境没有可用的保存对话框")
 		}
-		path, err := wailsruntime.SaveFileDialog(a.ctx, wailsruntime.SaveDialogOptions{
+		path, err := wailsruntime.SaveFileDialog(wctx, wailsruntime.SaveDialogOptions{
 			DefaultFilename: defaultName,
 			Filters:         []wailsruntime.FileFilter{{DisplayName: pattern, Pattern: pattern}},
 		})

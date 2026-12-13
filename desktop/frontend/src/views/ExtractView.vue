@@ -36,7 +36,15 @@ const resultApp = ref('');
 const resultOutputDir = ref('');
 const categoryFilter = ref('all');
 const logs = ref<string[]>([]);
-let loadedConfig: Record<string, unknown> = {};
+const MAX_EXTRACT_LOGS = 500;
+let refreshSeq = 0;
+
+function pushExtractLog(line: string) {
+  logs.value.push(line);
+  if (logs.value.length > MAX_EXTRACT_LOGS) {
+    logs.value.splice(0, logs.value.length - MAX_EXTRACT_LOGS);
+  }
+}
 let stopProgress = () => {};
 let stopDone = () => {};
 let stopScanDone = () => {};
@@ -161,20 +169,31 @@ function grouped(items: Package[]) {
 
 async function save() {
   await backend.call('config.save', {
-    ...loadedConfig,
     extract_packages_dir: directory.value,
   });
 }
 
+async function saveAndRefreshDirectory() {
+  try {
+    await save();
+    await refresh();
+  } catch (reason) {
+    error.value = `保存目录失败: ${messageOf(reason)}`;
+  }
+}
+
 async function refresh() {
+  const seq = ++refreshSeq;
   error.value = '';
   status.value = '';
   try {
     const user = accountUsers.value.find((item) => item.id === pickedUser.value)
       ?? accountUsers.value.find((item) => item.packages_dir && sameDir(item.packages_dir, directory.value));
     const data = await backend.call<{ items?: InventoryItem[]; summary?: InventorySummary }>('extract.inventory', { dir: directory.value, user_dir: user?.dir ?? '' });
+    if (seq !== refreshSeq) return;
     if (!data.items) {
       const listing = await backend.call<{ packages?: Package[] }>('extract.packages', { dir: directory.value });
+      if (seq !== refreshSeq) return;
       apps.value = grouped(listing.packages ?? []);
       // 与「可反编译」同一个判据：还原不了的小程序不计进数量。
       inventorySummary.value = { package_count: apps.value.filter((app) => !app.unsupported).length };
@@ -190,7 +209,7 @@ async function refresh() {
     }));
     inventorySummary.value = data.summary ?? { package_count: 0 };
   } catch (reason) {
-    error.value = `扫描目录失败: ${messageOf(reason)}`;
+    if (seq === refreshSeq) error.value = `扫描目录失败: ${messageOf(reason)}`;
   }
 }
 
@@ -250,7 +269,7 @@ async function decompileAll() {
         app.decompiled = true;
         if (item.name) app.name = item.name;
       }
-      if (item.error) logs.value.push(`${item.appid}: ${item.error}`);
+      if (item.error) pushExtractLog(`${item.appid}: ${item.error}`);
     }
     await refresh();
     progress.value = 100;
@@ -273,12 +292,13 @@ async function decompile(app: App) {
   progress.value = 0;
   status.value = `正在反编译 ${app.appid}`;
   try {
-    const data = await backend.call<{ files_count?: number; name?: string }>('extract.decompile', {
+    const data = await backend.call<{ files_count?: number; name?: string; output_dir?: string; dir?: string }>('extract.decompile', {
       dir: directory.value,
       appid: app.appid,
     });
     app.decompiled = true;
     if (data.name) app.name = data.name;
+    if (data.output_dir || data.dir) app.outputDir = data.output_dir || data.dir || app.outputDir;
     progress.value = 100;
     status.value = `反编译完成：${data.files_count ?? 0} 个文件`;
     notify(status.value, 'success');
@@ -291,7 +311,7 @@ async function decompile(app: App) {
 }
 
 async function scan(app: App) {
-  if (running.value && running.value !== app.appid) return;
+  if (running.value) return;
   if (!app.decompiled) { error.value = '请先反编译此小程序'; return; }
   error.value = '';
   running.value = app.appid;
@@ -475,7 +495,6 @@ async function copyFinding(finding: Finding) {
 async function initialize() {
   try {
     const config = await backend.call<Record<string, unknown>>('config.load');
-    loadedConfig = config;
     directory.value = String(config.extract_packages_dir ?? '');
     const candidateData = await loadCandidates();
     if (!directory.value) {
@@ -530,10 +549,12 @@ onMounted(() => {
     notify(status.value, 'success');
   });
   stopLog = backend.on<{ message?: string }>('extract_log', (event) => {
-    if (event.message) logs.value.push(event.message);
+    if (event.message) pushExtractLog(event.message);
   });
-  void initialize();
-  void detectAccounts();
+  void (async () => {
+    await initialize();
+    await detectAccounts();
+  })();
 });
 
 onBeforeUnmount(() => {
@@ -579,7 +600,7 @@ onBeforeUnmount(() => {
         <div class="panel-body stack">
           <div class="field">
             <div class="field-row">
-              <input id="extract-directory" data-testid="extract-directory" aria-label="包目录" v-model="directory" @change="save(); refresh()">
+              <input id="extract-directory" data-testid="extract-directory" aria-label="包目录" v-model="directory" @change="saveAndRefreshDirectory">
               <div class="path-help">
                 <button
                   type="button"

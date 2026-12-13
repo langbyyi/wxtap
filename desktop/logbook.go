@@ -19,11 +19,12 @@ const logMaxBytes = 1 << 20
 // <base>/logs/wxtap-YYYYMMDD.log, rotating the previous file to
 // wxtap-YYYYMMDD.<n>.log. Every method is safe for concurrent use.
 type operationLog struct {
-	mu      sync.Mutex
-	dir     string
-	file    *os.File
-	written int64
-	now     func() time.Time
+	mu               sync.Mutex
+	dir              string
+	file             *os.File
+	written          int64
+	rotateRetryAfter time.Time
+	now              func() time.Time
 }
 
 // openOperationLog creates the logger. An empty base (no user config dir)
@@ -85,12 +86,18 @@ func (l *operationLog) Log(level, message string) {
 		return
 	}
 	l.written += int64(n)
-	if l.written >= logMaxBytes {
+	if l.written >= logMaxBytes && !now.Before(l.rotateRetryAfter) {
 		_ = l.file.Close()
 		l.file = nil
 		if err := l.rotateLocked(); err != nil {
+			// If rename fails (e.g. external reader holding the file on Windows),
+			// reopen the active file and back off 30s rather than retrying 100
+			// Stat+Rename calls on every subsequent log line.
+			l.rotateRetryAfter = now.Add(30 * time.Second)
+			_ = l.openLockedAt(now)
 			return
 		}
+		l.rotateRetryAfter = time.Time{}
 	}
 }
 
@@ -130,6 +137,9 @@ func (l *operationLog) openLockedAt(now time.Time) error {
 	}
 	l.file = file
 	l.written = info.Size()
+	if l.written < logMaxBytes {
+		l.rotateRetryAfter = time.Time{}
+	}
 	return nil
 }
 

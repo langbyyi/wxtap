@@ -45,12 +45,16 @@ func (s *Server) callCDPCommand(ctx context.Context, raw json.RawMessage) (any, 
 	if method == "" {
 		return nil, fmt.Errorf("missing required argument \"method\"")
 	}
-	domain := method
-	if index := strings.Index(method, "."); index > 0 {
-		domain = method[:index]
+	index := strings.Index(method, ".")
+	if index <= 0 || index == len(method)-1 {
+		return nil, fmt.Errorf("CDP method %q must have the form Domain.command", method)
 	}
+	domain := method[:index]
 	if !cdpAllowedDomains[domain] {
 		return nil, fmt.Errorf("CDP domain %q is not allowed (allowed: Console, DOM, DOMSnapshot, Debugger, Log, Network, Overlay, Page, Performance, Runtime); dedicated tools cover capture, navigation and UI driving", domain)
+	}
+	if method == "Page.setDownloadBehavior" {
+		return nil, fmt.Errorf("CDP method %q is not allowed", method)
 	}
 	var params map[string]any
 	switch typed := args["params"].(type) {

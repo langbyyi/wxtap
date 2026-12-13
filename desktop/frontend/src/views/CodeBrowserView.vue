@@ -152,8 +152,24 @@ const windowStart = ref(1);
 const windowEnd = ref(CHUNK_LINES);
 // 反编译产物常是几百 KB 的单行代码，换行开关会被反复拨动，和主题一样记住它。
 const WRAP_KEY = 'code-wrap';
-const wrap = ref(localStorage.getItem(WRAP_KEY) === '1');
-watch(wrap, (value) => { localStorage.setItem(WRAP_KEY, value ? '1' : '0'); });
+function readWrapPref(): boolean {
+  try {
+    return localStorage.getItem(WRAP_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveWrapPref(enabled: boolean) {
+  try {
+    localStorage.setItem(WRAP_KEY, enabled ? '1' : '0');
+  } catch {
+    // 受限环境下保持会话内状态即可
+  }
+}
+
+const wrap = ref(readWrapPref());
+watch(wrap, (value) => { saveWrapPref(value); });
 const searchTruncated = ref(false);
 const totalLines = computed(() => activeTab.value?.lines ?? 0);
 const activeDisplayPath = computed(() => (activeTab.value ? resultPath(activeTab.value.path) : ''));
@@ -229,13 +245,16 @@ function clearHit() {
 }
 
 async function select(node: Node, hitLine?: number, hitText?: string) {
+  const reqProject = projectRequest;
   if (node.isDir) {
     if (!node.loaded) {
       try {
         const data = await backend.call<{ children?: Node[] }>('code.expandDir', { path: node.path });
+        if (reqProject !== projectRequest) return;
         node.children = normalize(data.children ?? []);
         node.loaded = true;
       } catch (reason) {
+        if (reqProject !== projectRequest) return;
         error.value = `展开目录失败: ${messageOf(reason)}`;
         return;
       }
@@ -253,7 +272,15 @@ async function select(node: Node, hitLine?: number, hitText?: string) {
   }
   try {
     const data = await backend.call<{ content?: string; size?: number; language?: string; truncated?: boolean; kind?: string; dataUrl?: string }>('code.readFile', { path: node.path });
+    if (reqProject !== projectRequest) return;
     error.value = '';
+    const raced = tabs.value.find((tab) => tab.path === node.path);
+    if (raced) {
+      raced.hitLine = hitLine;
+      raced.hitText = hitLine ? hitText : undefined;
+      showFile(node.path, hitLine);
+      return;
+    }
     const content = data.content ?? '';
     const kind = data.kind ?? 'text';
     tabs.value.push({
@@ -270,6 +297,7 @@ async function select(node: Node, hitLine?: number, hitText?: string) {
     });
     showFile(node.path, hitLine);
   } catch (reason) {
+    if (reqProject !== projectRequest) return;
     error.value = `读取文件失败: ${messageOf(reason)}`;
   }
 }
@@ -353,7 +381,9 @@ async function copyActiveContent() {
 // 小程序反编译页通过 hash 查询指定要审计的小程序（以及可选的具体文件）；
 // 没有指定时默认打开最近一次反编译的产物。
 async function applyIncomingTarget() {
+  const initialReq = projectRequest;
   await loadProjects();
+  if (initialReq !== projectRequest) return;
   const hash = window.location.hash;
   const separator = hash.indexOf('?');
   const query = separator >= 0 ? new URLSearchParams(hash.slice(separator + 1)) : null;
@@ -367,12 +397,13 @@ async function applyIncomingTarget() {
   const project = requested ?? projects.value[0];
   if (!project) return;
   await selectProject(project.appid);
+  const afterSelectReq = projectRequest;
   if (wanted && !requested) {
     // 文件路径属于那次产物，落到别的产物上就不能再拿去跳转
     error.value = '未找到指定的反编译产物，已打开最近一次的产物。';
     return;
   }
-  if (!file) return;
+  if (!file || afterSelectReq !== projectRequest) return;
   const target = projectFilePath(project.path, file);
   if (!target) {
     error.value = '源码路径无效，已拒绝打开。';
@@ -429,7 +460,7 @@ onBeforeUnmount(() => {
         </template>
       </ProjectTree>
 
-      <main class="panel editor-panel">
+      <div class="panel editor-panel" role="region" aria-label="代码编辑器">
         <CodeTabs
           ref="codeTabs"
           v-model:wrap="wrap"
@@ -453,7 +484,7 @@ onBeforeUnmount(() => {
           <strong>尚未打开文件</strong>
           <span>在左侧目录中点击文件开始浏览代码。</span>
         </div>
-      </main>
+      </div>
     </div>
   </section>
 </template>

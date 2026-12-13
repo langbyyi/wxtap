@@ -14,7 +14,7 @@ import (
 )
 
 // scanDirCall drives one scan_dir tools/call against the server directly and
-// returns the decoded payload (Go values, not JSON-roundtripped).
+// unwraps the MCP CallToolResult content[0].text JSON payload.
 func scanDirCall(t *testing.T, server *Server, dir string) map[string]any {
 	t.Helper()
 	params, _ := json.Marshal(map[string]any{"name": "scan_dir", "arguments": map[string]any{"dir": dir}})
@@ -22,9 +22,18 @@ func scanDirCall(t *testing.T, server *Server, dir string) map[string]any {
 	if resp.Error != nil {
 		t.Fatalf("scan_dir error: %s", resp.Error.Message)
 	}
-	payload, ok := resp.Result.(map[string]any)
+	envelope, ok := resp.Result.(map[string]any)
 	if !ok {
-		t.Fatalf("payload type = %T", resp.Result)
+		t.Fatalf("result envelope type = %T", resp.Result)
+	}
+	content, ok := envelope["content"].([]map[string]any)
+	if !ok || len(content) == 0 {
+		t.Fatalf("missing MCP content array: %#v", envelope)
+	}
+	text, _ := content[0]["text"].(string)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		t.Fatalf("decode scan_dir content JSON: %v (%s)", err, text)
 	}
 	return payload
 }
@@ -66,7 +75,7 @@ func TestScanDirAcceptsPollsAndCaches(t *testing.T) {
 		if envelope["status"] != "running" {
 			t.Fatalf("running envelope = %#v", envelope)
 		}
-		if done, _ := envelope["files_done"].(int); done == 2 {
+		if done, _ := envelope["files_done"].(float64); int(done) == 2 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -84,7 +93,7 @@ func TestScanDirAcceptsPollsAndCaches(t *testing.T) {
 	if done["cached"] != true {
 		t.Fatalf("finished scan should be cached: %#v", done)
 	}
-	if done["files_scanned"].(int) != 1 {
+	if scanned, _ := done["files_scanned"].(float64); int(scanned) != 1 {
 		t.Fatalf("files_scanned = %#v", done["files_scanned"])
 	}
 	findings, ok := done["findings"].([]any)

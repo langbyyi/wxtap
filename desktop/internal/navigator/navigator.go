@@ -100,12 +100,15 @@ func New(core Core, appID string) *Navigator {
 	return &Navigator{core: core, appID: appID}
 }
 
-// Invalidate drops the injection cache so the next call re-injects
-// (used after switching mini programs).
+// Invalidate drops the injection and route caches so the next call re-injects
+// and never serves stale routes from a previous mini program.
 func (n *Navigator) Invalidate() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.injected = false
+	n.pages = nil
+	n.tabBar = nil
+	n.appInfo = Config{}
 }
 
 // ensure injects the navigator hook once (or force re-injects).

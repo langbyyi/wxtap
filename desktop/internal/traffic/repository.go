@@ -38,7 +38,13 @@ type Repository struct {
 // Open opens (creating if needed) the database at dbPath and applies any
 // pending migrations from migrationsDir (sorted by file name).
 func Open(dbPath, migrationsDir string) (*Repository, error) {
-	dsn := "file:" + dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	if dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o750)
+		}
+	}
+	escapedPath := strings.NewReplacer("?", "%3f", "#", "%23").Replace(dbPath)
+	dsn := "file:" + escapedPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -118,8 +124,8 @@ func (r *Repository) InsertBatch(ctx context.Context, records []Record) (int, er
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO traffic_records
-		(id, seq, captured_at, api_type, name, appid, method, url, status, request_bytes, response_bytes, request_body, response_body)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(id, seq, captured_at, api_type, name, appid, method, url, status, duration_ms, request_bytes, response_bytes, request_body, response_body)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, fmt.Errorf("prepare insert: %w", err)
 	}
@@ -127,6 +133,10 @@ func (r *Repository) InsertBatch(ctx context.Context, records []Record) (int, er
 
 	inserted := 0
 	for _, record := range records {
+		capturedAt := record.CapturedAt
+		if capturedAt.IsZero() {
+			capturedAt = time.Now().UTC()
+		}
 		compressedRequest, err := compress(record.RequestBody)
 		if err != nil {
 			return inserted, fmt.Errorf("compress request body %s: %w", record.ID, err)
@@ -136,8 +146,8 @@ func (r *Repository) InsertBatch(ctx context.Context, records []Record) (int, er
 			return inserted, fmt.Errorf("compress response body %s: %w", record.ID, err)
 		}
 		result, err := stmt.ExecContext(ctx,
-			record.ID, record.Seq, record.CapturedAt.UnixNano(), record.APIType, record.Name, record.AppID,
-			record.Method, record.URL, string(record.Status),
+			record.ID, record.Seq, capturedAt.UnixNano(), record.APIType, record.Name, record.AppID,
+			record.Method, record.URL, string(record.Status), record.DurationMs,
 			len(record.RequestBody), len(record.ResponseBody),
 			compressedRequest, compressedResponse,
 		)
@@ -444,7 +454,7 @@ func (r *Repository) RecentRecordsAllApps(ctx context.Context, limit int) ([]Rec
 		limit = MaxRecentRecords
 	}
 	rows, err := r.db.QueryContext(ctx, `SELECT id, seq, captured_at, api_type, name, appid, method, url, status, request_body, response_body
-		FROM traffic_records ORDER BY captured_at DESC, seq DESC LIMIT ?`, limit)
+		FROM traffic_records ORDER BY captured_at DESC, seq DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("recent traffic: %w", err)
 	}
@@ -535,12 +545,74 @@ func (r *Repository) recentRecordsForAudit(ctx context.Context, appid, apiType, 
 	// 上面两张固定子句表拼出，值全部走 ? 参数，不存在外部注入面。
 	//nolint:gosec // G202: suffix is built from a fixed clause set; every value is a bound parameter.
 	rows, err := r.db.QueryContext(ctx, `SELECT id, seq, captured_at, api_type, name, appid, method, url, status, request_body, response_body
-		FROM traffic_records`+suffix+` ORDER BY seq DESC, id DESC LIMIT ?`, append(args, limit)...)
+		FROM traffic_records`+suffix+` ORDER BY captured_at DESC, seq DESC, id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("recent traffic for audit: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	return scanRecordRows(rows)
+}
+
+// GetRecord fetches one stored traffic record by primary key, including its
+// decompressed request/response bodies (bounded by MaxBodyBytes) and duration.
+func (r *Repository) GetRecord(ctx context.Context, id string) (Record, bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return Record{}, false, nil
+	}
+	var record Record
+	var capturedNanos int64
+	var status string
+	var request, response []byte
+	err := r.db.QueryRowContext(ctx, `SELECT id, seq, captured_at, api_type, name, appid, method, url, status, duration_ms, request_body, response_body
+		FROM traffic_records WHERE id = ?`, id).Scan(
+		&record.ID, &record.Seq, &capturedNanos, &record.APIType, &record.Name, &record.AppID,
+		&record.Method, &record.URL, &status, &record.DurationMs, &request, &response,
+	)
+	if err == sql.ErrNoRows {
+		return Record{}, false, nil
+	}
+	if err != nil {
+		return Record{}, false, fmt.Errorf("load record %s: %w", id, err)
+	}
+	record.CapturedAt = time.Unix(0, capturedNanos).UTC()
+	record.Status = Status(status)
+	record.RequestBody, err = decompressLimited(request, MaxBodyBytes)
+	if err != nil {
+		return Record{}, false, fmt.Errorf("decompress request body %s: %w", record.ID, err)
+	}
+	record.ResponseBody, err = decompressLimited(response, MaxBodyBytes)
+	if err != nil {
+		return Record{}, false, fmt.Errorf("decompress response body %s: %w", record.ID, err)
+	}
+	return record, true, nil
+}
+
+// GetRecordsByIDs fetches stored records matching ids in the caller's order,
+// omitting unknown IDs and capping the batch at MaxAuditRecords.
+func (r *Repository) GetRecordsByIDs(ctx context.Context, ids []string) ([]Record, error) {
+	if len(ids) == 0 {
+		return []Record{}, nil
+	}
+	if len(ids) > MaxAuditRecords {
+		ids = ids[:MaxAuditRecords]
+	}
+	out := make([]Record, 0, len(ids))
+	seen := make(map[string]Record, len(ids))
+	for _, id := range ids {
+		if cached, ok := seen[id]; ok {
+			out = append(out, cached)
+			continue
+		}
+		rec, found, err := r.GetRecord(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			seen[id] = rec
+			out = append(out, rec)
+		}
+	}
+	return out, nil
 }
 
 // GetBody returns the decompressed request or response body of one record.
@@ -576,7 +648,10 @@ func compress(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	if len(data) < compressThreshold {
+	// Payloads below compressThreshold stay raw unless they already start with
+	// the gzip magic header (0x1f 0x8b), which decompressLimited would otherwise
+	// try to gunzip on read.
+	if len(data) < compressThreshold && !(len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b) {
 		return data, nil
 	}
 	var buf bytes.Buffer

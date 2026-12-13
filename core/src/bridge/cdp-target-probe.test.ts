@@ -25,8 +25,14 @@ describe("isolated H5 connection probe", () => {
     const f = fixture(); const forwarded: unknown[] = [];
     f.bridge.addDevtools({ send: (message) => forwarded.push(JSON.parse(message as string)) });
     f.bridge.forwardDevtools(JSON.stringify({ id: 1_000_000_000, method: "Runtime.evaluate", params: { expression: "1" } }));
+    f.bridge.forwardDevtools(JSON.stringify({ id: 500_000_000, method: "Runtime.evaluate", params: { expression: "1" } }));
+    f.bridge.forwardDevtools(JSON.stringify({ id: -1, method: "Runtime.evaluate", params: { expression: "1" } }));
     expect(f.sent).toHaveLength(0);
-    expect(forwarded).toEqual([{ id: 1_000_000_000, error: { code: -32600, message: "CDP 命令 ID 位于内部验证保留区间，请使用小于 1000000000 的非负整数" } }]);
+    expect(forwarded).toEqual([
+      { id: 1_000_000_000, error: { code: -32600, message: "CDP 命令 ID 位于内部验证保留区间，请使用小于 1000000000 的非负整数" } },
+      { id: 500_000_000, error: { code: -32600, message: "CDP 命令 ID 位于内部命令保留区间，请使用小于 500000000 的非负整数" } },
+      { id: -1, error: { code: -32600, message: "CDP 命令 ID 必须是非负安全整数" } },
+    ]);
   });
 
   it("keeps delayed detached events private after successful cleanup", async () => {

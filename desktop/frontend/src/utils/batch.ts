@@ -2,6 +2,7 @@ export type BatchQueue<T> = {
   push: (record: T) => void;
   pushMany: (records: T[]) => void;
   flush: () => void;
+  flushAll: () => void;
   clear: () => void;
   dispose: () => void;
 };
@@ -82,10 +83,26 @@ export function createBatchQueue<T>(
     if (!timer) timer = setTimeout(flush, delayMs);
   }
 
+  function flushAll() {
+    cancelTimer();
+    cancelDrain();
+    if (disposed) return;
+    if (pending.length) {
+      backlog = backlog.length ? backlog.concat(pending) : pending;
+      pending = [];
+    }
+    while (!disposed && backlog.length) {
+      const chunk = backlog.length > applyLimit ? backlog.slice(0, applyLimit) : backlog;
+      backlog = chunk.length === backlog.length ? [] : backlog.slice(chunk.length);
+      apply(chunk);
+    }
+  }
+
   return {
     push(record) { enqueue([record]); },
     pushMany(records) { enqueue(records); },
     flush,
+    flushAll,
     clear() {
       pending = [];
       backlog = [];

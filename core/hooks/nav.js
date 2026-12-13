@@ -18,10 +18,11 @@
   var REDIRECT_LOG_MAX = 200;
   // 允许重新注入以支持切换小程序
   if (window._wxtapNavReady && window.nav && window.nav.wxFrame) {
-    // 检测 wxFrame 是否仍有效
+    // 检测 wxFrame 是否仍有效且未被卸载关闭
     try {
-      var testConfig = window.nav.wxFrame.__wxConfig;
-      if (testConfig && testConfig.pages) return; // 仍有效，跳过
+      var existingFrame = window.nav.wxFrame;
+      var testConfig = !existingFrame.closed && existingFrame.__wxConfig;
+      if (testConfig && testConfig.pages && existingFrame.wx) return; // 仍有效，跳过
     } catch(e) {}
   }
   window._wxtapNavReady = true;
@@ -79,15 +80,17 @@
     }
 
     loadConfiguration() {
-      this.config = this.wxFrame.__wxConfig;
+      this.config = (this.wxFrame && this.wxFrame.__wxConfig) || {};
       this.allPages = [].concat(this.config.pages || []);
 
       // 补充分包页面
       var subPkgs = this.config.subPackages || this.config.subpackages || [];
       var allPages = this.allPages;
       subPkgs.forEach(function(pkg) {
+        var cleanRoot = String((pkg && pkg.root) || '').replace(/^\/+|\/+$/g, '');
         (pkg.pages || []).forEach(function(page) {
-          var fullPath = pkg.root + '/' + page;
+          var cleanPage = String(page || '').replace(/^\/+/, '');
+          var fullPath = cleanRoot ? (cleanRoot + '/' + cleanPage) : cleanPage;
           if (allPages.indexOf(fullPath) === -1) {
             allPages.push(fullPath);
           }
@@ -143,12 +146,18 @@
 
     goTo(url) {
       var self = this;
+      var rawUrl = String(url || '');
+      var baseUrl = rawUrl.split('?')[0].split('#')[0];
+      var normalizedBase = baseUrl.replace(/^\/+/, '');
       var isTabBar = this.tabBarPages.some(function(page) {
-        return page === url || page === url.replace('/', '') || ('/' + page) === url;
+        return page.replace(/^\/+/, '') === normalizedBase;
       });
       return this._navPromise(function(onFail, onSuccess) {
+        var targetUrl = isTabBar
+          ? ('/' + normalizedBase)
+          : (rawUrl.indexOf('/') === 0 ? rawUrl : '/' + rawUrl);
         var options = {
-          url: url.startsWith('/') ? url : '/' + url,
+          url: targetUrl,
           success: onSuccess,
           fail: function(e) { onFail((e && e.errMsg) || 'navigateTo failed'); }
         };
@@ -167,9 +176,10 @@
     // 成 navigateTo——那是一次语义不同的导航。
     switchTo(route) {
       var self = this;
+      var rawRoute = String(route || '');
       return this._navPromise(function(onFail, onSuccess) {
         self._getNav('switchTab').call(self.wxFrame.wx, {
-          url: route.startsWith('/') ? route : '/' + route,
+          url: rawRoute.indexOf('/') === 0 ? rawRoute : '/' + rawRoute,
           success: onSuccess,
           fail: function(e) { onFail((e && e.errMsg) || 'switchTab failed'); }
         });
@@ -178,8 +188,9 @@
 
     _safeNavigate(pageUrl) {
       var self = this;
+      var rawPageUrl = String(pageUrl || '');
       return this._navPromise(function(onFail, onSuccess) {
-        var url = pageUrl.startsWith('/') ? pageUrl : '/' + pageUrl;
+        var url = rawPageUrl.indexOf('/') === 0 ? rawPageUrl : '/' + rawPageUrl;
         self._getNav('reLaunch').call(self.wxFrame.wx, {
           url: url,
           success: onSuccess,
@@ -204,11 +215,12 @@
 
     redirectTo(route) {
       var self = this;
+      var rawRoute = String(route || '');
       return this._navPromise(function(onFail, onSuccess) {
         // 走 _getNav：防跳转拦的是页面自己的调用，我们自己的导航必须绕过它，
         // 否则开启拦截后连「返回/重定向」都会被自己的守卫吃掉。
         self._getNav('redirectTo').call(self.wxFrame.wx, {
-          url: route.startsWith('/') ? route : '/' + route,
+          url: rawRoute.indexOf('/') === 0 ? rawRoute : '/' + rawRoute,
           success: onSuccess,
           fail: function(e) { onFail((e && e.errMsg) || 'redirectTo failed'); }
         });
@@ -239,18 +251,20 @@
         var pages = frame.getCurrentPages();
         if (!pages || !pages.length) { onFail('no page'); return; }
         var cur = pages[pages.length - 1];
-        var route = cur.route || cur.__route__ || '';
+        var route = String(cur.route || cur.__route__ || '').replace(/^\/+/, '');
         if (!route) { onFail('no route'); return; }
         refreshed = route;
         var url = '/' + route;
         var opts = cur.options || {};
-        var qs = Object.keys(opts).map(function(k) { return k + '=' + opts[k]; }).join('&');
+        var qs = Object.keys(opts).map(function(k) {
+          return encodeURIComponent(k) + '=' + encodeURIComponent(opts[k]);
+        }).join('&');
         if (qs) url += '?' + qs;
-        frame.wx.reLaunch({
+        self._getNav('reLaunch').call(frame.wx, {
           url: url,
           success: function() { onSuccess(); },
           fail: function() {
-            frame.wx.redirectTo({
+            self._getNav('redirectTo').call(frame.wx, {
               url: url,
               success: function() { onSuccess(); },
               fail: function(e) { onFail((e && e.errMsg) || 'reLaunch/redirectTo failed'); }
@@ -333,46 +347,36 @@
         if (log.length >= REDIRECT_LOG_MAX) log.shift();
         log.push(entry);
       };
-      // hook redirectTo — 拦截强制跳转，调用 success 防止页面卡死
-      wx.redirectTo = function(options) {
-        var url = (options && options.url) || '';
-        pushBlocked({type:'redirectTo', url:url, time:new Date().toLocaleTimeString()});
-        console.warn('[防跳转] 已拦截 redirectTo:', url);
-        if (options && options.success) options.success({errMsg:'redirectTo:ok'});
-        if (options && options.complete) options.complete({errMsg:'redirectTo:ok'});
+      var makeGuard = function(type, origFn, includeUrl) {
+        var wrapper = function(options) {
+          if (!self._redirectGuard) {
+            return origFn ? origFn.apply(wx, arguments) : undefined;
+          }
+          var url = includeUrl ? ((options && options.url) || '') : '';
+          pushBlocked({type:type, url:url, time:new Date().toLocaleTimeString()});
+          if (includeUrl) {
+            console.warn('[防跳转] 已拦截 ' + type + ':', url);
+          } else {
+            console.warn('[防跳转] 已拦截 ' + type);
+          }
+          var resObj = {errMsg:type + ':ok'};
+          var hasCb = !!(options && (typeof options.success === 'function' || typeof options.fail === 'function' || typeof options.complete === 'function'));
+          if (options && typeof options.success === 'function') options.success(resObj);
+          if (options && typeof options.complete === 'function') options.complete(resObj);
+          if (!hasCb && typeof Promise === 'function') return Promise.resolve(resObj);
+        };
+        return wrapper;
       };
-      // hook reLaunch — 拦截强制重启
-      wx.reLaunch = function(options) {
-        var url = (options && options.url) || '';
-        pushBlocked({type:'reLaunch', url:url, time:new Date().toLocaleTimeString()});
-        console.warn('[防跳转] 已拦截 reLaunch:', url);
-        if (options && options.success) options.success({errMsg:'reLaunch:ok'});
-        if (options && options.complete) options.complete({errMsg:'reLaunch:ok'});
-      };
-      // hook navigateTo — 拦截跳转新页面
-      wx.navigateTo = function(options) {
-        var url = (options && options.url) || '';
-        pushBlocked({type:'navigateTo', url:url, time:new Date().toLocaleTimeString()});
-        console.warn('[防跳转] 已拦截 navigateTo:', url);
-        if (options && options.success) options.success({errMsg:'navigateTo:ok'});
-        if (options && options.complete) options.complete({errMsg:'navigateTo:ok'});
-      };
-      // hook switchTab — 拦截切 tab：强制踢回首页/主 tab 的常用手段，漏掉它
-      // 守卫对最常见的强制跳转是透明的
-      wx.switchTab = function(options) {
-        var url = (options && options.url) || '';
-        pushBlocked({type:'switchTab', url:url, time:new Date().toLocaleTimeString()});
-        console.warn('[防跳转] 已拦截 switchTab:', url);
-        if (options && options.success) options.success({errMsg:'switchTab:ok'});
-        if (options && options.complete) options.complete({errMsg:'switchTab:ok'});
-      };
-      // hook navigateBack — 拦截程序化后退：登录页把人"退"出去同样是无授权跳转
-      wx.navigateBack = function(options) {
-        pushBlocked({type:'navigateBack', url:'', time:new Date().toLocaleTimeString()});
-        console.warn('[防跳转] 已拦截 navigateBack');
-        if (options && options.success) options.success({errMsg:'navigateBack:ok'});
-        if (options && options.complete) options.complete({errMsg:'navigateBack:ok'});
-      };
+      this._guardRedirectTo = makeGuard('redirectTo', this._origRedirectTo, true);
+      this._guardReLaunch = makeGuard('reLaunch', this._origReLaunch, true);
+      this._guardNavigateTo = makeGuard('navigateTo', this._origNavigateTo, true);
+      this._guardSwitchTab = makeGuard('switchTab', this._origSwitchTab, true);
+      this._guardNavigateBack = makeGuard('navigateBack', this._origNavigateBack, false);
+      wx.redirectTo = this._guardRedirectTo;
+      wx.reLaunch = this._guardReLaunch;
+      wx.navigateTo = this._guardNavigateTo;
+      wx.switchTab = this._guardSwitchTab;
+      wx.navigateBack = this._guardNavigateBack;
       return {ok:true};
     }
 
@@ -380,16 +384,25 @@
       if (!this._redirectGuard) return;
       this._redirectGuard = false;
       var wx = this.wxFrame.wx;
-      if (this._origRedirectTo) wx.redirectTo = this._origRedirectTo;
-      if (this._origReLaunch) wx.reLaunch = this._origReLaunch;
-      if (this._origNavigateTo) wx.navigateTo = this._origNavigateTo;
-      if (this._origSwitchTab) wx.switchTab = this._origSwitchTab;
-      if (this._origNavigateBack) wx.navigateBack = this._origNavigateBack;
+      // Only overwrite wx.<method> if no outer hook (e.g. wxapi) was stacked on
+      // top of our guard wrapper since enableRedirectGuard; if an outer hook is
+      // active, our wrapper's `!self._redirectGuard` pass-through preserves both
+      // the outer hook and the original function underneath.
+      if (this._origRedirectTo && wx.redirectTo === this._guardRedirectTo) wx.redirectTo = this._origRedirectTo;
+      if (this._origReLaunch && wx.reLaunch === this._guardReLaunch) wx.reLaunch = this._origReLaunch;
+      if (this._origNavigateTo && wx.navigateTo === this._guardNavigateTo) wx.navigateTo = this._origNavigateTo;
+      if (this._origSwitchTab && wx.switchTab === this._guardSwitchTab) wx.switchTab = this._origSwitchTab;
+      if (this._origNavigateBack && wx.navigateBack === this._guardNavigateBack) wx.navigateBack = this._origNavigateBack;
       this._origRedirectTo = null;
       this._origReLaunch = null;
       this._origNavigateTo = null;
       this._origSwitchTab = null;
       this._origNavigateBack = null;
+      this._guardRedirectTo = null;
+      this._guardReLaunch = null;
+      this._guardNavigateTo = null;
+      this._guardSwitchTab = null;
+      this._guardNavigateBack = null;
     }
 
     getBlockedRedirects() {
@@ -402,6 +415,9 @@
   }
 
   try {
+    if (window.nav && typeof window.nav.disableRedirectGuard === 'function') {
+      try { window.nav.disableRedirectGuard(); } catch (ignore) {}
+    }
     window.nav = new WxTapNavigator();
   } catch (e) {
     console.error('Navigator init failed:', e.message);

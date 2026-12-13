@@ -138,6 +138,7 @@ type DrainPage struct {
 	NextSeq       int64           `json:"nextSeq"`
 	NextUpdateSeq int64           `json:"nextUpdateSeq"`
 	HasMore       bool            `json:"hasMore"`
+	CaptureHealth map[string]any  `json:"capture_health,omitempty"`
 }
 
 // Core is the engine surface used by the MCP tools.
@@ -289,7 +290,7 @@ var readOnlyTools = map[string]bool{
 	"traffic_list": true, "traffic_get_body": true, "traffic_stats": true, "traffic_appids": true,
 	"engine_status": true, "hook_drain": true, "hook_stats": true,
 	"wechat_status": true, "node_status": true,
-	"miniapp_list": true, "targets_list": true,
+	"miniapp_list": true, "targets_list": true, "targets_probe": true,
 	"navigator_page_stack": true, "navigator_auto_visit_state": true, "navigator_blocked_redirects": true,
 	"code_projects": true, "code_list_dir": true, "paths_get": true,
 	"sessionkey_users": true, "sessionkey_scan_traffic": true, "sessionkey_scan_decompiled": true,
@@ -299,7 +300,7 @@ var readOnlyTools = map[string]bool{
 	"miniapp_list_contexts": true, "miniapp_get_info": true, "miniapp_get_storage": true,
 	"miniapp_get_storage_key": true, "miniapp_cloud_scan": true, "miniapp_scan_sensitive": true,
 	"miniapp_read_file": true, "miniapp_search_code": true, "miniapp_list_packages": true,
-	"miniapp_get_skills": true, "miniapp_get_source": true,
+	"miniapp_get_skills": true, "miniapp_get_source": true, "miniapp_a11y_tree": true,
 	"debugger_state": true, "debugger_call_stack": true, "debugger_list_scripts": true,
 	"debugger_get_scopes": true,
 	"hook_wait":           true,
@@ -323,7 +324,7 @@ var destructiveTools = map[string]bool{
 var idempotentTools = map[string]bool{
 	"session_start": true,
 	"hook_start":    true, "engine_start": true, "miniapp_switch": true,
-	"navigator_guard": true, "miniapp_navigate": true,
+	"navigator_guard": true,
 	"debugger_enable": true, "debugger_pause_on_exceptions": true,
 	"miniapp_decompile": true,
 }
@@ -397,7 +398,7 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 		if json.Unmarshal(scanner.Bytes(), &req) != nil || req.Method == "" {
 			continue
 		}
-		if strings.HasPrefix(req.Method, "notifications/") {
+		if isNotification(&req) {
 			continue
 		}
 		response := s.dispatchSafely(&req)
@@ -465,9 +466,12 @@ Manual order for step-by-step execution — nothing is captured before the last 
 3. miniapp_list, then miniapp_switch if several mini programs are open.
 4. hook_start {name:"wxapi"} (and/or "cloud"): capture begins at that moment; hook_drain stays empty before it.
 
-Then: hook_drain (records + settled updates, cursor-paged; waitMs>0 waits for new records after a flow is triggered) and traffic_records / traffic_get_body for the stored side. Read capture health (session_status or hook_stats) before concluding anything about missing data — pageDropped* counters mean permanently lost records. UI: miniapp_screenshot / click / type / navigate, miniapp_evaluate, miniapp_console_log, miniapp_get_storage. JS debugging: debugger_list_scripts, debugger_breakpoint {action:set}, debugger_control {action:pause|resume|step_*}, debugger_inspect (frame scopes / expressions) while paused; miniapp_get_source for script text. Offline audit: extract_inventory, miniapp_decompile, miniapp_search_code, miniapp_scan_sensitive, ak_verify. Resources (skill://, wxtap://reference/*) and prompts (wx_* workflows) carry the full methodology. Only the tools tools/list advertises are guaranteed to be callable: clients that pre-filter by the listing never dispatch names absent from it.`
+Then: hook_drain (records + settled updates, cursor-paged; waitMs>0 waits for new records after a flow is triggered) and traffic_records / traffic_get_body for the stored side. Read capture health via session_status before concluding anything about missing data — pageDropped* counters mean permanently lost records. UI: miniapp_screenshot / a11y_tree / click / type / navigate, miniapp_evaluate, miniapp_call, miniapp_console_log, miniapp_get_storage. JS debugging: debugger_list_scripts, debugger_breakpoint {action:set}, debugger_control {action:pause|resume|step_*}, debugger_inspect (frame scopes / expressions) while paused; miniapp_get_source for script text. Offline audit: extract_inventory, miniapp_decompile, miniapp_search_code, miniapp_scan_sensitive, ak_verify. Resources (skill://, wxtap://reference/*) and prompts (wx_* workflows) carry the full methodology. Only the tools tools/list advertises are guaranteed to be callable: clients that pre-filter by the listing never dispatch names absent from it.`
 
 func (s *Server) dispatch(req *request) *response {
+	if strings.TrimSpace(string(req.ID)) == "null" {
+		return fail(req, &rpcError{Code: -32600, Message: "invalid request: null id is not allowed"})
+	}
 	switch req.Method {
 	case "initialize":
 		return ok(req, s.initialize(req))
@@ -908,6 +912,7 @@ func (s *Server) callTool(req *request) *response {
 		}
 		// 默认打码：JSON 体走深走查、自由文本走身份规则；先打码后截断（截断
 		// 会把掩码劈开）。totalBytes 始终报库里的原始长度。
+		rawLen := len(body)
 		masked := args.Redact == nil || *args.Redact
 		if masked {
 			body, _ = redactBody(body)
@@ -920,10 +925,10 @@ func (s *Server) callTool(req *request) *response {
 			for i := 0; i < 4 && !utf8.ValidString(text); i++ {
 				text = text[:len(text)-1]
 			}
-			result = map[string]any{"part": args.Part, "body": text, "truncated": true, "totalBytes": len(body), "redacted": masked}
+			result = map[string]any{"part": args.Part, "body": text, "truncated": true, "totalBytes": rawLen, "redacted": masked}
 			break
 		}
-		result = map[string]any{"part": args.Part, "body": string(body), "truncated": false, "totalBytes": len(body), "redacted": masked}
+		result = map[string]any{"part": args.Part, "body": string(body), "truncated": false, "totalBytes": rawLen, "redacted": masked}
 	case "engine_status":
 		if s.deps.Core == nil {
 			return ok(req, toolError("core engine unavailable"))
@@ -1045,10 +1050,15 @@ func (s *Server) callTool(req *request) *response {
 		if args.Dir == "" {
 			return ok(req, toolError("dir is required"))
 		}
+		if s.deps.AllowedCodeRoot != "" {
+			if err := s.ensureWithinCodeRoot(args.Dir); err != nil {
+				return ok(req, toolError(err.Error()))
+			}
+		}
 		if info, err := os.Stat(args.Dir); err != nil || !info.IsDir() {
 			return ok(req, toolError("directory not found: "+args.Dir))
 		}
-		return ok(req, s.requestScan(args.Dir))
+		result = s.requestScan(args.Dir)
 	case "hook_wait":
 		result, err = s.hookWait(ctx, params.Arguments)
 		if err != nil {
@@ -1239,9 +1249,34 @@ func (s *Server) callPassThrough(ctx context.Context, name string, spec passThro
 			return nil, fmt.Errorf("missing required argument %q", key)
 		}
 	}
+	if name == "code_list_dir" && s.deps.AllowedCodeRoot != "" {
+		path, _ := callArgs["path"].(string)
+		if err := s.ensureWithinCodeRoot(path); err != nil {
+			return nil, err
+		}
+	}
 	result, err := s.appCall(ctx, spec.Method, callArgs)
 	if err != nil {
 		return nil, err
+	}
+	switch name {
+	case "engine_stop":
+		s.installMu.Lock()
+		clear(s.installGen)
+		s.installMu.Unlock()
+		s.breakpointMu.Lock()
+		clear(s.breakpoints)
+		s.breakpointMu.Unlock()
+		s.contextMu.Lock()
+		s.appServiceCtx, s.pageCtx, s.pageCtxRoute = 0, 0, ""
+		s.contextMu.Unlock()
+	case "miniapp_switch":
+		s.breakpointMu.Lock()
+		clear(s.breakpoints)
+		s.breakpointMu.Unlock()
+		s.contextMu.Lock()
+		s.appServiceCtx, s.pageCtx, s.pageCtxRoute = 0, 0, ""
+		s.contextMu.Unlock()
 	}
 	return normalizePassThrough(name, result), nil
 }
@@ -1279,6 +1314,10 @@ func toolError(message string) map[string]any {
 		"content": []map[string]any{{"type": "text", "text": message}},
 		"isError": true,
 	}
+}
+
+func isNotification(req *request) bool {
+	return len(strings.TrimSpace(string(req.ID))) == 0 || strings.HasPrefix(req.Method, "notifications/")
 }
 
 func ok(req *request, result any) *response {

@@ -30,6 +30,10 @@ const SCENE_WHITELIST = [
 
 // ── CDP Filter Patch (two layouts) ──
 
+// Pin NativeFunction / NativeCallback instances at module scope so QuickJS GC
+// never finalizes the trampoline while Interceptor.replace is active in C++.
+const retainedNativeHandles = [];
+
 // Newer flue builds hand the devtools payload to CastToJson, so the filter
 // function has to be replaced by a shim that still calls through to it.
 const replaceCDPFilter = (base, config) => {
@@ -43,6 +47,7 @@ const replaceCDPFilter = (base, config) => {
         castToJson(jsonOut, cborInput);
         return jsonOut;
     }, "pointer", ["pointer", "pointer", "pointer"]);
+    retainedNativeHandles.push(castToJson, filter);
     Interceptor.replace(base.add(config.CDPFilterHookOffset), filter);
 };
 
@@ -105,7 +110,14 @@ const enableRemoteDebug = (launchConfigPtr, remoteDebugConfigPtr, struct) => {
     // value there means the 23 inline bytes are a {pointer, length, capacity}
     // triple instead.
     if (stringPtr.add(23).readS8() < 0) {
-        stringPtr.readPointer().writeUtf8String(WEBSOCKET_URL);
+        const heapPtr = stringPtr.readPointer();
+        const capMask = uint64("0x7fffffffffffffff");
+        const rawCap = stringPtr.add(16).readU64().and(capMask).toNumber();
+        if (heapPtr.isNull() || rawCap < WEBSOCKET_URL.length + 1) {
+            send(`[hook:error] unsafe heap std::string capacity (${rawCap}) for websocket url`);
+            return;
+        }
+        heapPtr.writeUtf8String(WEBSOCKET_URL);
         stringPtr.add(8).writeU64(WEBSOCKET_URL.length);
     } else {
         stringPtr.writeUtf8String(WEBSOCKET_URL);
@@ -194,8 +206,8 @@ const patchLoadStart = (base, config) => {
 // ── Config Parsing ──
 
 const parseConfig = () => {
-    const rawConfig = `@@CONFIG@@`;
-    if (rawConfig.includes("@@")) {
+    const rawConfig = String.raw`@@CONFIG@@`;
+    if (rawConfig.startsWith("@@") && rawConfig.endsWith("@@")) {
         // Fallback test config: mirrors whatever the shipped tables carry, so a
         // script run by hand against a real client still hooks the right build.
         if (PLATFORM === "darwin") {

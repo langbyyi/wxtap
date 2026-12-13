@@ -121,7 +121,7 @@ onBeforeUnmount(() => {
               <div class="actions">
                 <StateToggle
                   test-id="engine-toggle"
-                  :active="store.status.frida"
+                  :active="Boolean(store.status.frida)"
                   :pending="store.starting ? 'start' : store.stopping ? 'stop' : ''"
                   :disabled="!store.status.frida && !cdpPortValid"
                   start-label="启动引擎"
@@ -136,9 +136,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <dl class="status-card panel">
+        <div class="status-card panel">
           <header class="panel-header"><h2>组件状态</h2></header>
-          <div class="panel-body">
+          <dl class="panel-body">
             <div class="status-row" data-testid="wechat-host">
               <dt>版本支持</dt>
               <dd :class="versionSupport.ok ? 'connected' : 'disconnected'">
@@ -160,8 +160,8 @@ onBeforeUnmount(() => {
             <div class="status-row" data-testid="connection-diagnosis" :title="connectionDetails">
               <dt>调试连接</dt><dd role="status">{{ connectionStage }}</dd>
             </div>
-          </div>
-        </dl>
+          </dl>
+        </div>
       </div>
 
       <aside v-if="allChannelsReady" class="callout ready-note" data-testid="ready-note">

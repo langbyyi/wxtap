@@ -202,3 +202,54 @@ func (b *refusingNavBridge) Call(ctx context.Context, method string, params map[
 	}
 	return b.navBridge.Call(ctx, method, params)
 }
+
+func TestNavigateStripsQueryBeforeVerifyingLandingRoute(t *testing.T) {
+	bridge := &queryStrippingNavBridge{navBridge: navBridge{route: "pages/index", depth: 1}}
+	messages := exchange(t, navigateTestDeps(bridge, &navCore{}),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"miniapp_navigate","arguments":{"route":"/pages/payment/pay?orderId=42#top","method":"navigateTo"}}}`+"\n")
+	text := toolText(t, messages, 1)
+	if toolFailed(t, messages, 1) || !strings.Contains(text, `"ok":true`) {
+		t.Fatalf("query-bearing route should verify against query-less stack route: %s", text)
+	}
+}
+
+type queryStrippingNavBridge struct{ navBridge }
+
+func (b *queryStrippingNavBridge) Call(ctx context.Context, method string, params map[string]any) (any, error) {
+	if method == "navigator.navigate" {
+		raw, _ := params["route"].(string)
+		clean, _, _ := strings.Cut(strings.TrimPrefix(raw, "/"), "?")
+		clean, _, _ = strings.Cut(clean, "#")
+		b.route = clean
+		b.depth++
+		return map[string]any{"ok": true}, nil
+	}
+	return b.navBridge.Call(ctx, method, params)
+}
+
+type viewportCore struct{ fakeCore }
+
+func (viewportCore) CDPCommand(_ context.Context, method string, _ map[string]any, _ int) (map[string]any, error) {
+	if method == "Page.getLayoutMetrics" {
+		return map[string]any{
+			"result": map[string]any{
+				"cssLayoutViewport": map[string]any{"clientWidth": float64(414), "clientHeight": float64(780)},
+			},
+		}, nil
+	}
+	return map[string]any{"result": map[string]any{}}, nil
+}
+
+func TestClickChecksStandardCDPViewportBounds(t *testing.T) {
+	messages := exchange(t, Deps{Core: &viewportCore{}}, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"miniapp_click","arguments":{"x":200,"y":300}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"miniapp_click","arguments":{"x":500,"y":300}}}`,
+	}, "\n")+"\n")
+	okText := toolText(t, messages, 1)
+	if toolFailed(t, messages, 1) || !strings.Contains(okText, `"viewport":{"height":780,"width":414}`) {
+		t.Fatalf("in-bounds click should report viewport: %s", okText)
+	}
+	if !toolFailed(t, messages, 2) || !strings.Contains(toolText(t, messages, 2), "outside the page viewport") {
+		t.Fatalf("out-of-bounds click must fail: %s", toolText(t, messages, 2))
+	}
+}

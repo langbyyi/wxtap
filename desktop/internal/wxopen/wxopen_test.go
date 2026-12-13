@@ -298,3 +298,77 @@ func TestEndpointTableStaysInspectionOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretKeyIsolationTokenRefreshGETValidationAndQrcodePayload(t *testing.T) {
+	var seenBody map[string]any
+	var calls int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt64(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/cgi-bin/qrcode/create" {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &seenBody)
+			_, _ = w.Write([]byte(`{"ticket":"t1"}`))
+			return
+		}
+		if n == 1 && r.URL.Query().Get("access_token") == "TOKEN-stale" {
+			_, _ = w.Write([]byte(`{"errcode":40001,"errmsg":"invalid credential"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer server.Close()
+
+	var tokenCalls int64
+	client := &Client{
+		HTTP:    server.Client(),
+		BaseURL: server.URL,
+		Token: func(_ context.Context, _, _, secret string) (string, int, error) {
+			n := atomic.AddInt64(&tokenCalls, 1)
+			if secret == "s1" && n == 1 {
+				return "TOKEN-stale", 7200, nil
+			}
+			return "TOKEN-" + secret, 7200, nil
+		},
+	}
+
+	// GET endpoint missing required openid fails before network call.
+	if _, err := client.Call(context.Background(), Request{
+		Mode: "oa", AccessKey: "wx-oa", SecretKey: "s1", Endpoint: "oa-user-info",
+	}); err == nil || !strings.Contains(err.Error(), "openid") {
+		t.Fatalf("expected missing required GET param error, got %v", err)
+	}
+	if atomic.LoadInt64(&tokenCalls) != 0 {
+		t.Fatal("failed GET param validation should not fetch a token")
+	}
+
+	// 40001 invalidates the cached token and retries once with a fresh token.
+	res, err := client.Call(context.Background(), Request{
+		Mode: "oa", AccessKey: "wx-oa", SecretKey: "s1", Endpoint: "oa-user-info",
+		Params: map[string]string{"openid": "o1", "access_token": "evil"},
+	})
+	if err != nil || res.ErrCode != 0 || !strings.Contains(res.URL, "access_token=TOKEN-s1") {
+		t.Fatalf("expected auto-refresh on 40001 and protected access_token, got res=%+v err=%v", res, err)
+	}
+
+	// Changing SecretKey for the same AccessKey must not reuse s1's token.
+	res2, err := client.Call(context.Background(), Request{
+		Mode: "oa", AccessKey: "wx-oa", SecretKey: "s2", Endpoint: "oa-tags",
+	})
+	if err != nil || !strings.Contains(res2.URL, "access_token=TOKEN-s2") {
+		t.Fatalf("secret change reused old token: url=%s err=%v", res2.URL, err)
+	}
+
+	// oa-qrcode-create formats nested action_info.scene.scene_str.
+	if _, err := client.Call(context.Background(), Request{
+		Mode: "oa", AccessKey: "wx-oa", SecretKey: "s2", Endpoint: "oa-qrcode-create",
+		Params: map[string]string{"action_name": "QR_STR_SCENE", "scene_str": "audit-1"},
+	}); err != nil {
+		t.Fatalf("oa-qrcode-create: %v", err)
+	}
+	actionInfo, _ := seenBody["action_info"].(map[string]any)
+	scene, _ := actionInfo["scene"].(map[string]any)
+	if scene["scene_str"] != "audit-1" {
+		t.Fatalf("oa-qrcode-create body = %#v, want nested action_info.scene.scene_str", seenBody)
+	}
+}

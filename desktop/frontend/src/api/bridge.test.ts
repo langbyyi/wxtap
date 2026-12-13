@@ -20,6 +20,7 @@ describe('createBackendBridge', () => {
         'cloudapi.start', 'cloudapi.status', 'cloudapi.stop', 'code.expandDir', 'code.formatAll', 'code.formatFile', 'code.openDir', 'code.project', 'code.readFile', 'code.search',
         'config.load', 'config.save', 'console.clear', 'console.list', 'engine.start', 'engine.status', 'engine.stop', 'engine.vconsole', 'extract.browse', 'extract.builtinPatterns',
         'extract.candidateDirs', 'extract.clearOutput', 'extract.decompile', 'extract.decompileAll', 'extract.defaultDir', 'extract.delete', 'extract.openDir', 'extract.packages', 'extract.scan', 'fetch.md', 'hook.inject', 'hook.list', 'hook.setGlobal', 'mcp.start', 'mcp.status', 'mcp.stop',
+        'miniapp.getLock', 'miniapp.list', 'miniapp.setLock', 'miniapp.switch',
         'navigator.autoVisit', 'navigator.autoVisitState', 'navigator.disableRedirectGuard',
         'navigator.enableRedirectGuard', 'navigator.getCurrentRoute', 'navigator.guardState', 'navigator.navigate', 'navigator.pages', 'navigator.stopAutoVisit',
         'node.detect', 'node.status',

@@ -504,24 +504,22 @@ func (s *ConfigStore) RememberAppName(appid, name string) error {
 	if appid == "" || name == "" || s == nil {
 		return nil
 	}
-	config, err := s.Load()
-	if err != nil {
-		return err
-	}
-	merged := map[string]any{}
-	if raw, ok := config[appNamesConfigKey].(map[string]any); ok {
-		for key, value := range raw {
-			if str, ok := value.(string); ok {
-				merged[key] = str
+	return s.Update(context.Background(), func(config map[string]any) bool {
+		merged := map[string]any{}
+		if raw, ok := config[appNamesConfigKey].(map[string]any); ok {
+			for key, value := range raw {
+				if str, ok := value.(string); ok {
+					merged[key] = str
+				}
 			}
 		}
-	}
-	if existing, _ := merged[appid].(string); existing == name {
-		return nil
-	}
-	merged[appid] = name
-	config[appNamesConfigKey] = merged
-	return s.Save(context.Background(), config)
+		if existing, _ := merged[appid].(string); existing == name {
+			return false
+		}
+		merged[appid] = name
+		config[appNamesConfigKey] = merged
+		return true
+	})
 }
 
 // Load returns the stored config (empty map when missing or corrupt).
@@ -544,6 +542,35 @@ func (s *ConfigStore) loadLocked() (map[string]any, error) {
 		return map[string]any{}, nil
 	}
 	return config, nil
+}
+
+// Update executes an atomic read-modify-write cycle on config.json under s.mu.
+// Returning false from mutate skips the disk write when nothing changed.
+func (s *ConfigStore) Update(ctx context.Context, mutate func(config map[string]any) bool) error {
+	if s == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	config, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	if !mutate(config) {
+		return nil
+	}
+	data, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o750); err != nil {
+		return err
+	}
+	return writeFileAtomic(s.path, data, 0o600)
 }
 
 // Save merges and persists the config. The mutex serializes read-modify-write

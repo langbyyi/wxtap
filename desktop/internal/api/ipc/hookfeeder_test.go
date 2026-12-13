@@ -1269,3 +1269,55 @@ func TestResetAckBetweenRoundsRedeliversTheBatch(t *testing.T) {
 		}
 	}
 }
+
+// A burst larger than feedDrainLimit (200) can carry updates in round 1 for
+// records that only arrive in round 2 of the same tick; applying updates after
+// all record rounds of the tick guarantees both storage and pending buffer see
+// the settled state instead of stranding rows in pending.
+func TestBurstOutOfOrderUpdatesSettleLaterRoundRecords(t *testing.T) {
+	total := feedDrainLimit + 50
+	core := &fakeFeederCore{
+		records: drainedRecords(total),
+		updates: []DrainedUpdate{{
+			Seq: 1,
+			Update: map[string]any{
+				"seq": int64(1), "rid": fmt.Sprintf("rid-%d", total),
+				"status": "success", "durationMs": float64(42),
+			},
+		}},
+	}
+	ingested := map[string]bool{}
+	settledInStore := map[string]bool{}
+	feeder := NewHookFeederWithUpdates(core, "wxapi", nil,
+		func(_ context.Context, batch []DrainedRecord) error {
+			for _, rec := range batch {
+				ingested[ridOf(rec.Record)] = true
+			}
+			return nil
+		},
+		func(_ context.Context, batch []DrainedUpdate) error {
+			for _, up := range batch {
+				rid := ridOf(up.Update)
+				if ingested[rid] {
+					settledInStore[rid] = true
+				}
+			}
+			return nil
+		},
+		nil)
+
+	feeder.drainOnce(context.Background())
+
+	targetRID := fmt.Sprintf("rid-%d", total)
+	if !settledInStore[targetRID] {
+		t.Fatalf("update for %s applied before round-2 record was ingested", targetRID)
+	}
+	polled, err := feeder.Poll()
+	if err != nil || len(polled) != total {
+		t.Fatalf("polled %d records (%v), want %d", len(polled), err, total)
+	}
+	last := polled[len(polled)-1]
+	if last["rid"] != targetRID || last["status"] != "success" {
+		t.Fatalf("round-2 record was not settled in pending buffer: %#v", last)
+	}
+}

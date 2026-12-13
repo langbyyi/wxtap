@@ -265,8 +265,10 @@ func (a *App) setupIPC() {
 			})
 		})
 
-	if base, err := userBaseDir(); err == nil {
-		a.configStore = ipc.NewConfigStore(base)
+	if base, err := a.effectiveBaseDir(); err == nil {
+		if a.configStore == nil {
+			a.configStore = ipc.NewConfigStore(base)
+		}
 		a.dataBase = base
 	}
 	// 审计面（assets.* / traffic.curl、replay、exportHar）：在 handler
@@ -787,6 +789,11 @@ func (a *App) registerEngineHandlers(r *ipc.Router) {
 		// 连接时 autoInjectHooks 判断要不要重装钩子的依据，留着它就会出现「没人点
 		// 开启捕获，记录却开始进库」。
 		a.stopAuditCapture()
+		a.resetInjectedHookScripts()
+		if a.navigatorCtl != nil {
+			a.navigatorCtl.Invalidate()
+			a.navigatorCtl.StopAutoVisit()
+		}
 		a.emitLog("info", "引擎已停止")
 		return map[string]any{"ok": true}, nil
 	})
@@ -877,18 +884,17 @@ func (a *App) registerWxapiHandlers(r *ipc.Router) {
 		// 游标必须与页内 seq 空间同起点：install 注入的钩子在（新 realm 里）从 1
 		// 重新计数，沿用旧 ack 会把之后的每条记录都静默跳过。
 		a.wxapiFeeder.ResetAck()
-		if err := a.wxapiFeeder.Start(); err != nil {
+		if err := a.wxapiFeeder.StartWithBeforeLoop(func(startCtx context.Context) {
+			// 「从此刻起记录」在边界上强制一次：在 drain 循环启动前清掉页内上一段的残留，
+			// 杜绝第一个 500ms tick 抢在 HookClear 之前把旧缓冲捞进本次捕获。
+			a.mu.Lock()
+			client := a.engine
+			a.mu.Unlock()
+			if client != nil {
+				_ = client.HookClear(startCtx, "wxapi")
+			}
+		}); err != nil {
 			return map[string]any{"ok": true}, err
-		}
-		// 「从此刻起记录」在边界上强制一次：页内可能还留着上一段的残留（最典型的是
-		// engine.stop —— 引擎已经没了，卸载钩子那次 CDP 到不了页面，页内缓冲连同
-		// 钩子一起活到下一次连接）。不清它，这批会在本次开始的第一个 tick 被当成新
-		// 记录补投，使用者又会看到「刚点下去就冒出一堆」。
-		a.mu.Lock()
-		client := a.engine
-		a.mu.Unlock()
-		if client != nil {
-			_ = client.HookClear(ctx, "wxapi")
 		}
 		return map[string]any{"ok": true}, nil
 	})
@@ -972,16 +978,17 @@ func (a *App) registerCloudHandlers(r *ipc.Router) {
 		if a.cloudFeeder.Running() {
 			return map[string]any{"ok": true}, nil
 		}
-		// 同 wxapi.start：游标与页内 seq 空间同起点，并在边界上清掉页内残留。
+		// 同 wxapi.start：游标与页内 seq 空间同起点，并在 drain 循环启动前清掉页内残留。
 		a.cloudFeeder.ResetAck()
-		if err := a.cloudFeeder.Start(); err != nil {
+		if err := a.cloudFeeder.StartWithBeforeLoop(func(startCtx context.Context) {
+			a.mu.Lock()
+			client := a.engine
+			a.mu.Unlock()
+			if client != nil {
+				_ = client.HookClear(startCtx, "cloud")
+			}
+		}); err != nil {
 			return map[string]any{"ok": true}, err
-		}
-		a.mu.Lock()
-		client := a.engine
-		a.mu.Unlock()
-		if client != nil {
-			_ = client.HookClear(ctx, "cloud")
 		}
 		return map[string]any{"ok": true}, nil
 	})
@@ -1105,7 +1112,11 @@ func (a *App) registerCloudHandlers(r *ipc.Router) {
 		if len(args.Items) == 0 {
 			return map[string]any{"error": "没有数据可导出"}, nil
 		}
-		savePath, err := wailsruntime.SaveFileDialog(a.ctx, wailsruntime.SaveDialogOptions{
+		wctx := a.wailsContext()
+		if wctx == nil {
+			return nil, fmt.Errorf("当前环境没有可用的保存对话框")
+		}
+		savePath, err := wailsruntime.SaveFileDialog(wctx, wailsruntime.SaveDialogOptions{
 			DefaultFilename: "cloud_audit_report.xlsx",
 			Filters:         []wailsruntime.FileFilter{{DisplayName: "Excel Files (*.xlsx)", Pattern: "*.xlsx"}},
 		})
@@ -1277,7 +1288,11 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 			Dir string `json:"dir"`
 		}
 		_ = json.Unmarshal(params, &args)
-		dir, err := wailsruntime.OpenDirectoryDialog(a.ctx, extractBrowseDialogOptions(args.Dir))
+		wctx := a.wailsContext()
+		if wctx == nil {
+			return nil, fmt.Errorf("当前环境没有可用的目录选择对话框")
+		}
+		dir, err := wailsruntime.OpenDirectoryDialog(wctx, extractBrowseDialogOptions(args.Dir))
 		if err != nil {
 			return nil, err
 		}
@@ -1374,6 +1389,10 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 			dir = ipc.DefaultPackagesDir()
 		}
 		if dir == "" {
+			if task.ID != "" {
+				taskDone = true
+				_, _ = a.tasks.Finish(task.ID, "failed", "未找到包目录", "未找到微信小程序包目录")
+			}
 			return nil, fmt.Errorf("未找到微信小程序包目录，请显式指定 dir")
 		}
 
@@ -1413,6 +1432,10 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 				"text":    "正在反编译 " + appID,
 			})
 			if err := ctx.Err(); err != nil {
+				if task.ID != "" {
+					taskDone = true
+					_, _ = a.tasks.Finish(task.ID, "failed", "批量反编译已取消", err.Error())
+				}
 				return nil, err
 			}
 			outDir := a.decompileOutputDir(appID)
@@ -1525,8 +1548,9 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 		}
 		if entries, err := os.ReadDir(dir); err == nil {
 			for _, entry := range entries {
-				if entry.IsDir() && strings.HasPrefix(entry.Name(), args.AppID) {
-					if err := safeRemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+				name := entry.Name()
+				if entry.IsDir() && hasAppIDSiblingPrefix(name, args.AppID) {
+					if err := safeRemoveAll(filepath.Join(dir, name)); err != nil {
 						return nil, err
 					}
 				}
@@ -1616,6 +1640,7 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 		if target == "" {
 			target = a.extractOutputRoot()
 		}
+		a.ensureManagedDirectory(target)
 		return map[string]any{"ok": true}, openInExplorer(target)
 	})
 
@@ -1721,7 +1746,7 @@ func (a *App) registerSettingsHandlers(r *ipc.Router) {
 		base := resolveSyncBaseDir()
 		logDir := ""
 		hookScripts := filepath.Join(base, "hook_scripts")
-		if dir, err := userBaseDir(); err == nil {
+		if dir, err := a.effectiveBaseDir(); err == nil {
 			logDir = filepath.Join(dir, "logs")
 			// HookStore 读写的是数据目录下的 hook_scripts；设置页与注入脚本页的
 			// 「脚本目录」必须指向那里，否则用户放进随包资源目录的脚本会被应用
@@ -1748,7 +1773,13 @@ func (a *App) registerSettingsHandlers(r *ipc.Router) {
 		if args.URL == "" {
 			return nil, fmt.Errorf("url is required")
 		}
-		wailsruntime.BrowserOpenURL(a.ctx, args.URL)
+		parsedURL, parseErr := url.Parse(args.URL)
+		if parseErr != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+			return nil, fmt.Errorf("仅支持打开 http/https 链接")
+		}
+		if wctx := a.wailsContext(); wctx != nil {
+			wailsruntime.BrowserOpenURL(wctx, args.URL)
+		}
 		return map[string]any{"ok": true}, nil
 	})
 	r.Register("shell.openFolder", func(_ context.Context, params json.RawMessage) (any, error) {
@@ -1756,6 +1787,7 @@ func (a *App) registerSettingsHandlers(r *ipc.Router) {
 			Path string `json:"path"`
 		}
 		_ = json.Unmarshal(params, &args)
+		a.ensureManagedDirectory(args.Path)
 		return map[string]any{"ok": true}, openInExplorer(args.Path)
 	})
 }
@@ -1908,9 +1940,7 @@ func (a *App) registerLocalServiceHandlers(r *ipc.Router) {
 			a.mu.Unlock()
 			return map[string]any{"ok": true, "already_running": true, "port": port, "url": mcpHTTPURL(port)}, nil
 		}
-		if a.mcpSSE == nil {
-			a.mcpSSE = mcp.NewSSE(buildAppMCPServer(a, args.Tools))
-		}
+		a.mcpSSE = mcp.NewSSE(buildAppMCPServer(a, args.Tools))
 		if err := a.mcpSSE.Start(args.Port); err != nil {
 			a.mu.Unlock()
 			return nil, err
@@ -2087,14 +2117,10 @@ func (a *App) registerMiscHandlers(r *ipc.Router) {
 		if err != nil {
 			return nil, fmt.Errorf("无法定位可执行文件: %w", err)
 		}
-		var args []string
-		if update.NeedsSecondProcess() {
-			// Windows cannot replace a running executable, so the replacement has
-			// to wait for this process to exit before it can swap — which also
-			// stops two instances sharing one WebView2 user data directory.
-			// macOS replaces a running bundle in place, so it restarts immediately.
-			args = append(args, relaunchWaitFlag, strconv.Itoa(os.Getpid()))
-		}
+		// Always pass -relaunch-wait so the replacement waits for this process to
+		// release locks/ports and avoids racing ApplyPending + CleanupAfterLaunch
+		// on both Windows and macOS.
+		args := []string{relaunchWaitFlag, strconv.Itoa(os.Getpid())}
 		command := exec.Command(executable, args...)
 		configureGUIProcess(command)
 		if err := command.Start(); err != nil {
@@ -2141,10 +2167,17 @@ func (a *App) registerMiniappHandlers(r *ipc.Router) {
 			return nil, err
 		}
 		if ok {
-			// The switched-to miniapp has its own page-local sequence space:
-			// restart the drain from 0 or its early records are skipped.
+			// The switched-to miniapp has its own page-local sequence space and
+			// routes: stop any running auto-visit on the old app, drop route and
+			// user-script realm caches, and restart all drain cursors from 0.
 			a.wxapiFeeder.ResetAck()
 			a.cloudFeeder.ResetAck()
+			a.consoleFeeder.ResetAck()
+			if a.navigatorCtl != nil {
+				a.navigatorCtl.StopAutoVisit()
+				a.navigatorCtl.Invalidate()
+			}
+			a.resetInjectedHookScripts()
 		}
 		return map[string]any{"ok": ok}, nil
 	})
@@ -2711,7 +2744,7 @@ func (a *App) hookStore() *ipc.HookStore {
 	}
 	// hook_scripts/ lives next to the data: it is the only place the user drops
 	// scripts into, so the hook page lists exactly what that directory holds.
-	a.hookStoreOnce = ipc.NewHookStore(a.dataBase)
+	a.hookStoreOnce = ipc.NewHookStoreWithConfig(a.dataBase, a.configStore)
 	return a.hookStoreOnce
 }
 
@@ -2796,13 +2829,35 @@ func (a *App) startStatusPoller() {
 			if current == nil {
 				continue
 			}
+			dead := false
+			broken := false
+			deadReason := "Core 进程已退出，引擎不可用"
 			select {
 			case <-current.WaitExited():
-				// Report an unexpected Core exit once per process, with the
+				dead = true
+			case <-current.Broken():
+				dead = true
+				broken = true
+				deadReason = "Core 通信连接已断开，引擎不可用"
+			default:
+			}
+			if dead {
+				// Report an unexpected Core loss once per process, with the
 				// last stderr lines so the reason is observable.
 				if reportedDown != current {
 					reportedDown = current
-					message := "Core 进程已退出，引擎不可用"
+					if broken {
+						// A broken pipe leaves Core alive holding port 9421/CDP and Frida;
+						// terminate the zombie promptly rather than waiting for the next RPC.
+						go current.Shutdown()
+					}
+					a.stopAuditCapture()
+					a.resetInjectedHookScripts()
+					if a.navigatorCtl != nil {
+						a.navigatorCtl.Invalidate()
+						a.navigatorCtl.StopAutoVisit()
+					}
+					message := deadReason
 					if stderrLines := current.RecentStderr(); len(stderrLines) > 0 {
 						tail := stderrLines
 						if len(tail) > 5 {
@@ -2820,7 +2875,6 @@ func (a *App) startStatusPoller() {
 				}
 				last = engine.EngineStatus{}
 				continue
-			default:
 			}
 			ctx, cancel := context.WithTimeout(pollCtx, 2*time.Second)
 			status, err := current.Status(ctx)
@@ -2828,17 +2882,25 @@ func (a *App) startStatusPoller() {
 			if err != nil {
 				continue
 			}
-			if payload, ok := appInfoEvent(last.AppInfo, status.AppInfo); ok {
+			payload, appInfoChanged := appInfoEvent(last.AppInfo, status.AppInfo)
+			if appInfoChanged {
 				a.emit("app_info", payload)
 				// 身份首次上报（或变化）时把名字记进 config：反编译产物与流量
 				// 库都只有 appid，这里是小程序名唯一的持久来源。
 				a.rememberAppName(status.AppInfo)
 			}
-			if status.Frida != last.Frida || status.Miniapp != last.Miniapp || status.Devtools != last.Devtools {
+			if status.Frida != last.Frida || status.Miniapp != last.Miniapp || status.Devtools != last.Devtools ||
+				status.Generation != last.Generation || appInfoChanged {
 				a.emit("status", engineStatusPayload(status))
 			}
+			if last.Miniapp && !status.Miniapp {
+				a.resetInjectedHookScripts()
+				if a.navigatorCtl != nil {
+					a.navigatorCtl.Invalidate()
+				}
+			}
 			if shouldAutoInjectHooks(last, status) {
-				a.goBackground(a.autoInjectHooks)
+				a.triggerAutoInjectHooks()
 			}
 			last = status
 		}
@@ -2866,6 +2928,44 @@ func (a *App) startStatusPoller() {
 // global, which are injected again here. A *running* capture has to be
 // re-hooked here for the same reason: its page-side sequence space restarted at
 // 1 with the new realm, so the ack has to follow.
+func hasAppIDSiblingPrefix(dirName, appID string) bool {
+	if !strings.HasPrefix(dirName, appID) || len(dirName) <= len(appID) {
+		return false
+	}
+	switch dirName[len(appID)] {
+	case '_', '-', '.':
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) triggerAutoInjectHooks() {
+	a.autoInjectMu.Lock()
+	if a.autoInjectRunning {
+		a.autoInjectPending = true
+		a.autoInjectMu.Unlock()
+		return
+	}
+	a.autoInjectRunning = true
+	a.autoInjectPending = false
+	a.autoInjectMu.Unlock()
+
+	a.goBackground(func() {
+		for {
+			a.autoInjectHooks()
+			a.autoInjectMu.Lock()
+			if !a.autoInjectPending {
+				a.autoInjectRunning = false
+				a.autoInjectMu.Unlock()
+				return
+			}
+			a.autoInjectPending = false
+			a.autoInjectMu.Unlock()
+		}
+	})
+}
+
 func (a *App) autoInjectHooks() {
 	time.Sleep(500 * time.Millisecond)
 	core := &engineBridge{app: a}
@@ -3069,8 +3169,15 @@ func (a *App) currentRouteHandler(ctx context.Context, _ json.RawMessage) (any, 
 	return map[string]any{"route": route}, nil
 }
 
+func (a *App) effectiveBaseDir() (string, error) {
+	if strings.TrimSpace(a.dataBase) != "" {
+		return a.dataBase, nil
+	}
+	return userBaseDir()
+}
+
 func (a *App) extractOutputRoot() string {
-	if base, err := userBaseDir(); err == nil {
+	if base, err := a.effectiveBaseDir(); err == nil {
 		return filepath.Join(base, "output")
 	}
 	return "output"
@@ -3178,8 +3285,72 @@ func (a *App) releaseUpdateSlot() {
 	a.updateRunningMu.Unlock()
 }
 
+func (a *App) ensureManagedDirectory(path string) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.Contains(trimmed, "://") {
+		return
+	}
+	abs, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return
+	}
+	if _, statErr := os.Stat(abs); statErr == nil {
+		return
+	}
+	managed := []string{a.extractOutputRoot()}
+	if base, baseErr := a.effectiveBaseDir(); baseErr == nil && base != "" {
+		managed = append(managed, filepath.Join(base, "hook_scripts"), filepath.Join(base, "logs"))
+	}
+	for _, candidate := range managed {
+		if candidate == "" {
+			continue
+		}
+		candAbs, candErr := filepath.Abs(filepath.Clean(candidate))
+		if candErr != nil {
+			continue
+		}
+		if candAbs == abs || (runtime.GOOS == "windows" && strings.EqualFold(candAbs, abs)) {
+			_ = os.MkdirAll(abs, 0o750)
+			return
+		}
+	}
+}
+
+func validateOpenDirectory(path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", errors.New("目录路径不能为空")
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.Contains(trimmed, "://") {
+		return "", fmt.Errorf("拒绝打开非本地目录路径: %s", trimmed)
+	}
+	abs, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		// Opening a file path (e.g. SettingsView's dbPath .../traffic.db) must
+		// open its containing directory rather than executing the file or failing.
+		parent := filepath.Dir(abs)
+		parentInfo, parentErr := os.Stat(parent)
+		if parentErr != nil || !parentInfo.IsDir() {
+			return "", fmt.Errorf("目标路径不是目录: %s", abs)
+		}
+		return parent, nil
+	}
+	return abs, nil
+}
+
 func openInExplorer(path string) error {
-	command, args := fileManagerCommand(runtime.GOOS, path)
+	abs, err := validateOpenDirectory(path)
+	if err != nil {
+		return err
+	}
+	command, args := fileManagerCommand(runtime.GOOS, abs)
 	cmd := exec.Command(command, args...)
 	configureGUIProcess(cmd)
 	if err := cmd.Start(); err != nil {

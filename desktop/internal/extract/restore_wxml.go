@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -31,8 +32,24 @@ var (
 )
 
 func restoreWXML(root string) ([]string, error) {
-	framePath, data, err := readFrameSource(root)
-	if err != nil || framePath == "" {
+	frames, err := collectBundleFiles(root, isPageFrameBundle)
+	if err != nil || len(frames) == 0 {
+		return nil, err
+	}
+	var allWritten []string
+	for _, framePath := range frames {
+		written, err := restoreWXMLFromFile(root, framePath)
+		allWritten = append(allWritten, written...)
+		if err != nil {
+			return allWritten, err
+		}
+	}
+	return allWritten, nil
+}
+
+func restoreWXMLFromFile(root, framePath string) ([]string, error) {
+	data, err := os.ReadFile(framePath)
+	if err != nil {
 		return nil, err
 	}
 	if len(data) > maxRestoreScriptBytes {
@@ -60,7 +77,9 @@ func restoreWXML(root string) ([]string, error) {
 	// registration below after every factory has been declared.
 	runtimeData := wxmlAssignmentPattern.ReplaceAll(data, nil)
 	vm := goja.New()
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(wxmlRestoreTimeout, func() {
+		timedOut.Store(true)
 		vm.Interrupt("WXML restoration timed out")
 	})
 	defer timer.Stop()
@@ -84,12 +103,18 @@ var __vd_version_info__ = {};
 
 	var written []string
 	for _, assignment := range assignments {
+		if timedOut.Load() {
+			return written, errors.New("WXML restoration timed out")
+		}
 		if len(assignment) < 3 {
 			continue
 		}
 		name := string(assignment[1])
 		expression := string(assignment[2])
 		value, err := vm.RunString(expression)
+		if timedOut.Load() {
+			return written, errors.New("WXML restoration timed out")
+		}
 		if err != nil {
 			// A generated template can depend on browser-only runtime state. Its
 			// raw source was already extracted, so leave that one template intact
@@ -97,6 +122,9 @@ var __vd_version_info__ = {};
 			continue
 		}
 		value, err = resolveFunctionResult(vm, value)
+		if timedOut.Load() {
+			return written, errors.New("WXML restoration timed out")
+		}
 		if err != nil {
 			continue
 		}
@@ -120,20 +148,6 @@ var __vd_version_info__ = {};
 		written = append(written, target)
 	}
 	return written, nil
-}
-
-func readFrameSource(root string) (string, []byte, error) {
-	for _, name := range []string{"page-frame.html", "page-frame.js", "pageframe.js"} {
-		path := filepath.Join(root, name)
-		data, err := os.ReadFile(path)
-		if err == nil {
-			return path, data, nil
-		}
-		if !os.IsNotExist(err) {
-			return "", nil, err
-		}
-	}
-	return "", nil, nil
 }
 
 func resolveFunctionResult(vm *goja.Runtime, value goja.Value) (goja.Value, error) {
@@ -352,7 +366,9 @@ func formatWXMLAttribute(value any) string {
 }
 
 func restoreWebviewWXML(root string) ([]string, error) {
-	chunks, err := filepath.Glob(filepath.Join(root, "*.webview.js"))
+	chunks, err := collectBundleFiles(root, func(lowerBase string) bool {
+		return strings.HasSuffix(lowerBase, ".webview.js")
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -361,22 +377,60 @@ func restoreWebviewWXML(root string) ([]string, error) {
 	}
 
 	vm := newRestoreRuntime()
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(wxmlRestoreTimeout, func() {
+		timedOut.Store(true)
 		vm.Interrupt("WXML chunk restoration timed out")
 	})
 	defer timer.Stop()
 
-	if runtimePath := filepath.Join(root, "app-wxss.js"); fileExists(runtimePath) {
+	wxssRuntimes, _ := collectBundleFiles(root, isAppWXSSBundle)
+	for _, runtimePath := range wxssRuntimes {
+		if timedOut.Load() {
+			return nil, errors.New("WXML chunk restoration timed out")
+		}
 		if data, err := os.ReadFile(runtimePath); err == nil && len(data) <= maxRestoreScriptBytes {
 			_, _ = vm.RunString(wrapRestoreScript(string(data)))
 		}
 	}
+	// Also load any page-frame runtime scripts so shared $gwx / $gwx0 helpers are
+	// available to subpackage *.webview.js chunks.
+	frameRuntimes, _ := collectBundleFiles(root, isPageFrameBundle)
+	for _, framePath := range frameRuntimes {
+		if timedOut.Load() {
+			return nil, errors.New("WXML chunk restoration timed out")
+		}
+		data, err := os.ReadFile(framePath)
+		if err != nil || len(data) > maxRestoreScriptBytes {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(framePath), ".html") {
+			matches := scriptBlockPattern.FindAllSubmatch(data, -1)
+			var scripts []byte
+			for _, match := range matches {
+				if len(match) > 1 {
+					scripts = append(scripts, match[1]...)
+					scripts = append(scripts, '\n')
+				}
+			}
+			data = scripts
+		}
+		data = looseWXMLElsePattern.ReplaceAll(data, []byte("$1"))
+		runtimeData := wxmlAssignmentPattern.ReplaceAll(data, nil)
+		_, _ = vm.RunString(wrapRestoreScript(string(runtimeData)))
+	}
 	for _, chunkPath := range chunks {
+		if timedOut.Load() {
+			return nil, errors.New("WXML chunk restoration timed out")
+		}
 		data, err := os.ReadFile(chunkPath)
 		if err != nil || len(data) > maxRestoreScriptBytes {
 			continue
 		}
 		_, _ = vm.RunString(wrapRestoreScript(string(data)))
+	}
+	if timedOut.Load() {
+		return nil, errors.New("WXML chunk restoration timed out")
 	}
 
 	appCodeValue := vm.Get("__wxAppCode__")
@@ -392,10 +446,16 @@ func restoreWebviewWXML(root string) ([]string, error) {
 	var firstErr error
 	sawFuncExport := false
 	for _, name := range appCode.Keys() {
+		if timedOut.Load() {
+			return written, errors.New("WXML chunk restoration timed out")
+		}
 		if !strings.HasSuffix(name, ".wxml") {
 			continue
 		}
 		value, err := resolveWebviewResult(vm, appCode.Get(name))
+		if timedOut.Load() {
+			return written, errors.New("WXML chunk restoration timed out")
+		}
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -491,10 +551,12 @@ var global = this;
 var outerGlobal = this;
 var __wxAppCode__ = {};
 var __wxAppData = {};
+var __wxConfig = {};
+var __COMMON_STYLESHEETS__ = {};
 var __WXML_GLOBAL__ = {entrys:{},defines:{},modules:{},ops:[],ops_cached:{},ops_set:{},ops_init:{}};
 var __GWX_GLOBAL__ = {};
 var __vd_version_info__ = {};
-var setCssToHead = function(){};
+var setCssToHead = function(){return function(){};};
 var require = function(){};
 var define = function(){};
 var Component = function(){};
@@ -507,7 +569,11 @@ var Behavior = function(){};
 }
 
 func wrapRestoreScript(source string) string {
-	return "try {\n" + source + "\n} catch (e) {}\n"
+	// Run at top-level Program scope rather than inside a JS `try { ... }` block:
+	// Goja block-scopes `function $gwx...()` declarations inside `{ ... }`,
+	// whereas top-level RunString hoists all global function/var declarations
+	// before executing and returns any uncaught JS exception as a Go error.
+	return source + "\n"
 }
 
 func resolveWebviewResult(vm *goja.Runtime, value goja.Value) (goja.Value, error) {

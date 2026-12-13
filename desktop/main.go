@@ -99,23 +99,6 @@ func webviewUserDataDir() string {
 	return filepath.Join(dataDir(), "webview")
 }
 
-// waitForProcess blocks until pid exits, then lets the launch continue.
-func waitForProcess(pid int) {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return
-	}
-	exited := make(chan struct{})
-	go func() {
-		_, _ = process.Wait()
-		close(exited)
-	}()
-	select {
-	case <-exited:
-	case <-time.After(relaunchWaitTimeout):
-	}
-}
-
 // applyStagedUpdate swaps a downloaded version into the install directory and
 // restarts into it. It runs before Wails starts, and the restart is part of the
 // same step rather than optional, because the process image is the previous

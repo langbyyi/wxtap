@@ -101,4 +101,19 @@ describe('createBatchQueue', () => {
     expect(applied).toEqual([[1, 2]]);
     vi.useRealTimers();
   });
+
+  it('drains all pending and backlog chunks synchronously on flushAll', () => {
+    vi.useFakeTimers();
+    const applied: number[][] = [];
+    const queue = createBatchQueue<number>((records) => applied.push(records), { delayMs: 50, applyLimit: 2 });
+
+    queue.pushMany([1, 2, 3, 4, 5]);
+    queue.flush();
+    expect(applied).toEqual([[1, 2]]);
+
+    queue.pushMany([6, 7]);
+    queue.flushAll();
+    expect(applied).toEqual([[1, 2], [3, 4], [5, 6], [7]]);
+    vi.useRealTimers();
+  });
 });

@@ -1190,4 +1190,61 @@ describe("miniapp identity", () => {
   it("returns nothing when no config is reachable", () => {
     expect(runIdentity({})).toEqual({});
   });
+
+  it("probes a background miniapp identity even while another miniapp holds the lock and preserves locked console coverage", async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = new CdpBridge({ probeDelayMs: 100 });
+      const first = peer();
+      const second = peer();
+      bridge.addMiniapp(first.value);
+      bridge.addMiniapp(second.value);
+
+      const capturedLogs: Array<Record<string, unknown>> = [];
+      bridge.onConsole = (entry) => capturedLogs.push(entry);
+      bridge.setConsolePageCoverage({ ok: false, errorsHooked: true });
+
+      // Background miniapp 2 sends setupContext while miniapp 1 is locked.
+      bridge.receiveMiniapp(encodeCdpMessage({
+        sequence: 1,
+        category: "setupContext",
+        operationId: 0,
+        payload: "{}",
+        jsContextId: "",
+      }), 2);
+
+      // Miniapp 1's page error coverage must remain intact (no duplicate exceptionThrown).
+      bridge.receiveMiniapp(encodeCdpMessage({
+        sequence: 2,
+        category: "chromeDevtoolsResult",
+        operationId: 0,
+        payload: JSON.stringify({
+          method: "Runtime.exceptionThrown",
+          params: { exceptionDetails: { text: "boom" } },
+        }),
+        jsContextId: "",
+      }), 1);
+      expect(capturedLogs).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(100);
+      const targetsCmd = lastPayload(second.sent);
+      expect(targetsCmd.method).toBe("Target.getTargets");
+      respond(bridge, 2, targetsCmd.id as number, {
+        targetInfos: [{
+          targetId: "bg-1",
+          title: "后台小程序",
+          url: "https://servicewechat.com/wxbb00000000000002/1/page-frame.html",
+        }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(bridge.listMiniapps()).toEqual([
+        { id: 1, appid: "", name: "", locked: true },
+        { id: 2, appid: "wxbb00000000000002", name: "后台小程序", locked: false },
+      ]);
+      await vi.advanceTimersByTimeAsync(20_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

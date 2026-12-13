@@ -110,7 +110,11 @@ func pageIndexEntryFor(root, page, pkg string) (pageIndexEntry, bool) {
 	files := map[string]string{}
 	for _, ext := range []string{".wxml", ".wxss", ".js", ".json"} {
 		rel := page + ext
-		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err == nil {
+		target, err := safeChildPath(root, rel)
+		if err != nil {
+			return pageIndexEntry{}, false
+		}
+		if _, err := os.Stat(target); err == nil {
 			files[strings.TrimPrefix(ext, ".")] = rel
 		}
 	}

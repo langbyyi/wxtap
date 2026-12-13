@@ -6,7 +6,7 @@ import { copyText } from '../utils/notify';
 // 资产详情块：完整 URL、标签、来源列表、流量记录跳转。明细表的行展开与
 // 结构树/页面分组的叶子详情共用，形状与 AssetsView 的 AssetItem 子集一致。
 type AssetSource = { type: string; ref: string };
-type AssetLike = { url: string; host: string; path: string; tags?: string[]; sources: AssetSource[]; trafficSeen?: boolean };
+type AssetLike = { kind?: string; url: string; host: string; path: string; tags?: string[]; sources: AssetSource[]; trafficSeen?: boolean };
 
 const props = defineProps<{ asset: AssetLike }>();
 const router = useRouter();
@@ -16,9 +16,12 @@ const hasTraffic = computed(
   () => props.asset.trafficSeen === true || props.asset.sources.some((source) => source.type === 'traffic'),
 );
 
-// host+path 正好是流量记录 URL 的公共子串，作为关键词预填历史记录页。
+// HTTP/WS 端点用 host+path 匹配 URL；云函数记录的 name 只是函数名，拼上 host 会筛成空集。
 function openInTraffic() {
-  void router.push({ path: '/traffic', query: { q: `${props.asset.host}${props.asset.path}` } });
+  const q = props.asset.kind === 'cloud' || props.asset.url.startsWith('cloud://') || (!props.asset.path.startsWith('/') && !props.asset.host.includes('.'))
+    ? (props.asset.path || props.asset.url)
+    : `${props.asset.host}${props.asset.path}`;
+  void router.push({ path: '/traffic', query: { q } });
 }
 
 function copyUrl() {

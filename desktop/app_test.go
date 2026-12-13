@@ -1243,3 +1243,38 @@ func TestWebviewUserDataDirUsesExecutableDirectory(t *testing.T) {
 		t.Fatalf("webview user-data directory = %q, want %q", got, want)
 	}
 }
+
+func TestValidateOpenDirectoryResolvesFilesToParentAndManagedDirsCreateOnDemand(t *testing.T) {
+	base := t.TempDir()
+	app := NewApp()
+	app.ctx = context.Background()
+	app.dataBase = base
+	app.setupIPC()
+
+	if app.dataBase != base {
+		t.Fatalf("setupIPC overwrote app.dataBase: got %q, want %q", app.dataBase, base)
+	}
+	dbFile := filepath.Join(base, "traffic.db")
+	if err := os.WriteFile(dbFile, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotDir, err := validateOpenDirectory(dbFile)
+	if err != nil {
+		t.Fatalf("validateOpenDirectory on file path: %v", err)
+	}
+	if gotDir != base {
+		t.Fatalf("validateOpenDirectory(file) = %q, want parent %q", gotDir, base)
+	}
+
+	outDir := app.extractOutputRoot()
+	app.ensureManagedDirectory(outDir)
+	if info, err := os.Stat(outDir); err != nil || !info.IsDir() {
+		t.Fatalf("ensureManagedDirectory did not create output dir %q: %v", outDir, err)
+	}
+
+	unmanaged := filepath.Join(base, "unmanaged-nonexistent")
+	app.ensureManagedDirectory(unmanaged)
+	if _, err := os.Stat(unmanaged); !os.IsNotExist(err) {
+		t.Fatalf("ensureManagedDirectory must not create arbitrary paths: %q", unmanaged)
+	}
+}

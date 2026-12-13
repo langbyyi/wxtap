@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,10 +22,14 @@ import (
 type SSEServer struct {
 	server *Server
 
-	mu       sync.Mutex
-	sessions map[string]chan []byte
-	httpSrv  *http.Server
-	port     int
+	mu         sync.Mutex
+	sessions   map[string]chan []byte
+	httpSrv    *http.Server
+	port       int
+	stopCh     chan struct{}
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	postWG     sync.WaitGroup
 }
 
 // NewSSE wraps an MCP server for SSE transport.
@@ -34,11 +40,9 @@ func NewSSE(server *Server) *SSEServer {
 // Start binds 127.0.0.1:port (0 = ephemeral) and serves until Stop. Starting
 // a running server restarts it (same pattern as cloudapi.Server).
 func (s *SSEServer) Start(port int) error {
+	s.Stop()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.httpSrv != nil {
-		s.stopLocked()
-	}
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		// Surfaced verbatim in the MCP page, so it is Chinese like the rest of the
@@ -46,6 +50,7 @@ func (s *SSEServer) Start(port int) error {
 		// failure reads the same way.
 		return fmt.Errorf("无法启动 MCP 服务（127.0.0.1:%d，端口被占用时请在本页换一个端口）：%w", port, err)
 	}
+	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
 	s.httpSrv = &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -58,13 +63,70 @@ func (s *SSEServer) Start(port int) error {
 	return nil
 }
 
-// Stop shuts the server down (safe if never started).
+// Stop shuts the server down (safe if never started) and waits for any
+// in-flight POST tool dispatches to finish after cancelling their contexts.
+// Concurrent Stop callers (e.g. Start restarting while shutdown drains) all
+// block until postWG has finished draining.
 func (s *SSEServer) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.httpSrv != nil {
-		s.stopLocked()
+	for s.stopCh != nil {
+		wait := s.stopCh
+		s.mu.Unlock()
+		<-wait
+		s.mu.Lock()
 	}
+	if s.httpSrv == nil && s.baseCancel == nil {
+		s.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	s.stopCh = done
+	srv := s.httpSrv
+	cancel := s.baseCancel
+	s.httpSrv = nil
+	s.port = 0
+	s.baseCtx = nil
+	s.baseCancel = nil
+	s.sessions = map[string]chan []byte{}
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if srv != nil {
+		// Force-close: SSE streams are always in-flight, a graceful shutdown
+		// would block on them forever.
+		_ = srv.Close()
+	}
+	s.postWG.Wait()
+
+	s.mu.Lock()
+	s.stopCh = nil
+	close(done)
+	s.mu.Unlock()
+}
+
+func (s *SSEServer) beginPost(r *http.Request) (context.Context, func(), bool) {
+	s.mu.Lock()
+	if s.stopCh != nil {
+		s.mu.Unlock()
+		return nil, nil, false
+	}
+	if s.baseCtx == nil {
+		s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
+	}
+	base := s.baseCtx
+	s.postWG.Add(1)
+	s.mu.Unlock()
+
+	reqCtx, cancelReq := context.WithCancel(r.Context())
+	stopHook := context.AfterFunc(base, cancelReq)
+	cleanup := func() {
+		stopHook()
+		cancelReq()
+		s.postWG.Done()
+	}
+	return reqCtx, cleanup, true
 }
 
 // Running reports whether the server is up.
@@ -81,15 +143,6 @@ func (s *SSEServer) Port() int {
 	return s.port
 }
 
-func (s *SSEServer) stopLocked() {
-	// Force-close: SSE streams are always in-flight, a graceful shutdown
-	// would block on them forever.
-	_ = s.httpSrv.Close()
-	s.httpSrv = nil
-	s.port = 0
-	s.sessions = map[string]chan []byte{}
-}
-
 // Handler returns the HTTP handler exposing /sse and /messages (legacy
 // HTTP+SSE transport) plus /mcp (Streamable HTTP, the current MCP transport).
 // All three share one listener so a client only needs the port.
@@ -102,11 +155,14 @@ func (s *SSEServer) Handler() http.Handler {
 }
 
 func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
-	// 与 /mcp 同一道 DNS rebinding 防线（见 http.go 的 isLoopbackHost）：
-	// 服务只绑 127.0.0.1，但浏览器页面可以对 loopback 发跨站请求并读走 SSE
-	// 流——拿到 sessionId 就等于拿到全部工具。
-	if host := r.Host; !isLoopbackHost(host) {
-		http.Error(w, "invalid host", http.StatusForbidden)
+	// 与 /mcp 同一道 DNS rebinding 与跨站防线（见 http.go 的 isLoopbackHost / isAllowedOrigin）。
+	if !isLoopbackHost(r.Host) || !isAllowedOrigin(r.Header.Get("Origin")) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -121,6 +177,12 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	inbox := make(chan []byte, 16)
 	s.mu.Lock()
+	if s.stopCh != nil {
+		s.mu.Unlock()
+		http.Error(w, "server stopping", http.StatusServiceUnavailable)
+		return
+	}
+	base := s.baseCtx
 	s.sessions[session] = inbox
 	s.mu.Unlock()
 	defer func() {
@@ -128,6 +190,11 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		delete(s.sessions, session)
 		s.mu.Unlock()
 	}()
+
+	var baseDone <-chan struct{}
+	if base != nil {
+		baseDone = base.Done()
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -148,6 +215,8 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+		case <-baseDone:
+			return
 		case <-r.Context().Done():
 			return
 		}
@@ -155,11 +224,27 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SSEServer) handleMessages(w http.ResponseWriter, r *http.Request) {
-	// 与 /sse 同一道 DNS rebinding 防线：恶意页面拿到 sessionId 就能驱动全部工具。
-	if host := r.Host; !isLoopbackHost(host) {
-		http.Error(w, "invalid host", http.StatusForbidden)
+	// 与 /sse 同一道 DNS rebinding 与跨站防线：恶意页面拿到 sessionId 就能驱动全部工具。
+	if !isLoopbackHost(r.Host) || !isAllowedOrigin(r.Header.Get("Origin")) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+		http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	reqCtx, endPost, ok := s.beginPost(r)
+	if !ok {
+		http.Error(w, "server stopping", http.StatusServiceUnavailable)
+		return
+	}
+	defer endPost()
+
 	session := r.URL.Query().Get("sessionId")
 	s.mu.Lock()
 	inbox, exists := s.sessions[session]
@@ -188,13 +273,15 @@ func (s *SSEServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	req.ctx = r.Context()
-	if response := s.server.dispatchSafely(&req); response != nil {
-		data, err := json.Marshal(response)
-		if err == nil {
-			select {
-			case inbox <- data:
-			default: // client is not reading; drop instead of blocking
+	req.ctx = reqCtx
+	if !isNotification(&req) {
+		if response := s.server.dispatchSafely(&req); response != nil {
+			data, err := json.Marshal(response)
+			if err == nil {
+				select {
+				case inbox <- data:
+				default: // client is not reading; drop instead of blocking
+				}
 			}
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/langbyyi/wxtap/desktop/internal/assets"
 	"github.com/langbyyi/wxtap/desktop/internal/replay"
@@ -88,7 +89,7 @@ func (s *AuditService) assetArchiveDir() string {
 // having never built.
 func (s *AuditService) restoreArchive(appid string) {
 	appid = strings.TrimSpace(appid)
-	if appid == "" {
+	if appid == "" || ValidateAppID(appid) != nil {
 		return
 	}
 	data, err := os.ReadFile(filepath.Join(s.assetArchiveDir(), appid+".json"))
@@ -114,7 +115,7 @@ func (s *AuditService) restoreArchive(appid string) {
 // appid are not archived: there is no program the archive could claim.
 func (s *AuditService) saveArchive(appid string, inventory *assets.Inventory, builtAt time.Time) {
 	appid = strings.TrimSpace(appid)
-	if appid == "" || inventory == nil {
+	if appid == "" || ValidateAppID(appid) != nil || inventory == nil {
 		return
 	}
 	payload, err := json.Marshal(struct {
@@ -137,7 +138,7 @@ func (s *AuditService) saveArchive(appid string, inventory *assets.Inventory, bu
 // restores its archive. Best-effort for the same reason as saveArchive.
 func (s *AuditService) rememberTarget(appid string) {
 	appid = strings.TrimSpace(appid)
-	if appid == "" || s.config == nil {
+	if appid == "" || ValidateAppID(appid) != nil || s.config == nil {
 		return
 	}
 	_ = s.config.Save(context.Background(), map[string]any{assetTargetConfigKey: appid})
@@ -214,7 +215,7 @@ type AssetsScanParams struct {
 // directory does not exist, so the build falls back to the remaining sources.
 func (s *AuditService) decompiledDir(appid string) string {
 	appid = strings.TrimSpace(appid)
-	if appid == "" || s.config == nil {
+	if appid == "" || ValidateAppID(appid) != nil || s.config == nil {
 		return ""
 	}
 	dir := filepath.Join(s.config.Dir(), "output", appid)
@@ -227,6 +228,12 @@ func (s *AuditService) decompiledDir(appid string) string {
 // AssetsScan accepts one inventory build. The build runs in
 // the background and only acceptance is answered synchronously.
 func (s *AuditService) AssetsScan(params AssetsScanParams) (map[string]any, error) {
+	params.AppID = strings.TrimSpace(params.AppID)
+	if params.AppID != "" {
+		if err := ValidateAppID(params.AppID); err != nil {
+			return nil, err
+		}
+	}
 	// 目录不再由界面手填：一个 appid 的产物目录固定在 output/<appid>，缺省
 	// dir 时按目标自动解析（未反编译则保持空，构建退回其余来源）。
 	if strings.TrimSpace(params.Dir) == "" {
@@ -393,6 +400,7 @@ type AssetsExportParams struct {
 	Save   bool   `json:"save"`
 	Kind   string `json:"kind"`
 	Host   string `json:"host"`
+	Query  string `json:"query"`
 }
 
 // assetsExportExtensions maps export formats onto save-dialog extensions; the
@@ -413,7 +421,7 @@ func (s *AuditService) AssetsExport(params AssetsExportParams) (map[string]any, 
 	if inventory == nil {
 		return map[string]any{"ok": false, "error": "没有可导出的资产清单，请先构建"}, nil
 	}
-	content, err := inventory.Filter(params.Kind, params.Host, "").Export(params.Format)
+	content, err := inventory.Filter(params.Kind, params.Host, params.Query).Export(params.Format)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
@@ -439,23 +447,14 @@ type TrafficAuditParams struct {
 	ID string `json:"id"`
 }
 
-// auditRecord fetches one record from the recent audit window (the same 500
-// newest records the inventory build reads). A record outside the window reads
-// as missing: the audit surface is deliberately bounded.
+// auditRecord fetches one record directly by primary key so curl and replay
+// work on any row visible in the paginated history table, not just the 500
+// newest records.
 func (s *AuditService) auditRecord(ctx context.Context, id string) (traffic.Record, bool, error) {
 	if s.repo == nil {
 		return traffic.Record{}, false, fmt.Errorf("存储初始化失败，流量记录不可用")
 	}
-	records, err := s.repo.RecentRecordsForAudit(ctx, "", "", traffic.MaxAuditRecords)
-	if err != nil {
-		return traffic.Record{}, false, err
-	}
-	for _, record := range records {
-		if record.ID == id {
-			return record, true, nil
-		}
-	}
-	return traffic.Record{}, false, nil
+	return s.repo.GetRecord(ctx, id)
 }
 
 // TrafficCurl renders one stored record as curl command lines.
@@ -495,11 +494,16 @@ func (s *AuditService) TrafficReplay(ctx context.Context, params TrafficAuditPar
 	if err != nil {
 		return nil, err
 	}
+	defer client.Close()
 	result := client.Send(ctx, target)
 	body := result.Body
 	truncated := result.Truncated
 	if len(body) > replayBodyLimit {
-		body = body[:replayBodyLimit]
+		cut := replayBodyLimit
+		for i := 0; i < 3 && cut > 0 && !utf8.RuneStart(body[cut]); i++ {
+			cut--
+		}
+		body = body[:cut]
 		truncated = true
 	}
 	payload := map[string]any{
@@ -522,36 +526,28 @@ type TrafficExportHarParams struct {
 }
 
 // TrafficExportHar renders captured requests as a HAR 1.2 document and saves
-// it next to the user-chosen path. ids empty means the recent request window;
-// explicit ids pick from the same window (older rows cannot be named).
+// it next to the user-chosen path. ids empty exports the recent request window;
+// explicit ids look up the requested rows directly by primary key.
 func (s *AuditService) TrafficExportHar(ctx context.Context, params TrafficExportHarParams) (map[string]any, error) {
 	if s.repo == nil {
 		return nil, fmt.Errorf("存储初始化失败，流量记录不可用")
 	}
-	records, err := s.repo.RecentRecordsForAudit(ctx, "", "", traffic.MaxAuditRecords)
+	var (
+		records []traffic.Record
+		err     error
+	)
+	if len(params.IDs) == 0 {
+		records, err = s.repo.RecentRecordsForAudit(ctx, "", "", traffic.MaxAuditRecords)
+	} else {
+		records, err = s.repo.GetRecordsByIDs(ctx, params.IDs)
+	}
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[string]traffic.Record, len(records))
-	for _, record := range records {
-		byID[record.ID] = record
-	}
 	entries := []replay.HAREntry{}
-	if len(params.IDs) == 0 {
-		for _, record := range records {
-			if entry, ok := harEntryOfRecord(record); ok {
-				entries = append(entries, entry)
-			}
-		}
-	} else {
-		for _, id := range params.IDs {
-			record, found := byID[id]
-			if !found {
-				continue
-			}
-			if entry, ok := harEntryOfRecord(record); ok {
-				entries = append(entries, entry)
-			}
+	for _, record := range records {
+		if entry, ok := harEntryOfRecord(record); ok {
+			entries = append(entries, entry)
 		}
 	}
 	data := replay.BuildHAR(entries)

@@ -2,6 +2,7 @@ package extract
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -18,8 +20,24 @@ import (
 var wxssCallPattern = regexp.MustCompile(`(?s)setCssToHead\s*\(`)
 
 func restoreWXSS(root string) ([]string, error) {
-	sourcePath, data, err := readStyleSource(root)
-	if err != nil || sourcePath == "" {
+	sources, err := collectStyleSources(root)
+	if err != nil || len(sources) == 0 {
+		return nil, err
+	}
+	var allWritten []string
+	for _, sourcePath := range sources {
+		written, err := restoreWXSSFromFile(root, sourcePath)
+		allWritten = append(allWritten, written...)
+		if err != nil {
+			return allWritten, err
+		}
+	}
+	return allWritten, nil
+}
+
+func restoreWXSSFromFile(root, sourcePath string) ([]string, error) {
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
 		return nil, err
 	}
 	if len(data) > maxRestoreScriptBytes {
@@ -41,37 +59,37 @@ func restoreWXSS(root string) ([]string, error) {
 	}
 
 	styles := map[string]string{}
-	vm := goja.New()
+	common := map[string]any{}
+	vm := newRestoreRuntime()
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(wxmlRestoreTimeout, func() {
+		timedOut.Store(true)
 		vm.Interrupt("WXSS restoration timed out")
 	})
 	defer timer.Stop()
-
+	if err := vm.Set("__COMMON_STYLESHEETS__", &common); err != nil {
+		return nil, err
+	}
+	noop := vm.ToValue(func(goja.FunctionCall) goja.Value { return goja.Undefined() })
 	callback := func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 2 {
-			return goja.Undefined()
+			return noop
 		}
 		stylePath := stylePathFromCall(call)
 		if stylePath == "" {
-			return goja.Undefined()
+			return noop
 		}
-		styles[stylePath] += styleTokensToCSS(call.Argument(0).Export(), stylePath)
-		return goja.Undefined()
+		styles[stylePath] += styleTokensToCSS(resolveStyleTokens(call.Argument(0).Export(), common), stylePath)
+		return noop
 	}
 	if err := vm.Set("setCssToHead", callback); err != nil {
 		return nil, err
 	}
-	patch := `
-var noCss = true;
-var window = {};
-var navigator = {userAgent: "iPhone"};
-var document = {getElementsByTagName: function() { return []; }};
-var define = function() {};
-var require = function() {};
-var __COMMON_STYLESHEETS__ = {};
-`
-	if _, err := vm.RunString(patch + "\ntry {\n" + string(data) + "\n} catch (e) {}\n"); err != nil {
+	if _, err := vm.RunString("var noCss = true;\ntry {\n" + string(data) + "\n} catch (e) {}\n"); err != nil {
 		return nil, fmt.Errorf("initialize WXSS runtime: %w", err)
+	}
+	if timedOut.Load() {
+		return nil, errors.New("WXSS restoration timed out")
 	}
 
 	var written []string
@@ -94,18 +112,10 @@ var __COMMON_STYLESHEETS__ = {};
 	return written, nil
 }
 
-func readStyleSource(root string) (string, []byte, error) {
-	for _, name := range []string{"app-wxss.js", "page-frame.js", "pageframe.js", "page-frame.html"} {
-		file := filepath.Join(root, name)
-		data, err := os.ReadFile(file)
-		if err == nil {
-			return file, data, nil
-		}
-		if !os.IsNotExist(err) {
-			return "", nil, err
-		}
-	}
-	return "", nil, nil
+func collectStyleSources(root string) ([]string, error) {
+	return collectBundleFiles(root, func(lowerBase string) bool {
+		return isAppWXSSBundle(lowerBase) || isPageFrameBundle(lowerBase)
+	})
 }
 
 func stylePathFromCall(call goja.FunctionCall) string {
@@ -194,9 +204,9 @@ func formatStyleNumber(value int64) string {
 }
 
 func relativeStylePath(stylePath, target string) string {
-	dir := path.Dir(strings.ReplaceAll(stylePath, "\\", "/"))
-	target = strings.ReplaceAll(target, "\\", "/")
-	target = strings.TrimPrefix(target, "/")
+	cleanStyle := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(stylePath, "\\", "/"), "./"), "/")
+	dir := path.Dir(cleanStyle)
+	target = strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(target, "\\", "/"), "./"), "/")
 	relative, err := filepath.Rel(filepath.FromSlash(dir), filepath.FromSlash(target))
 	if err != nil {
 		return target
@@ -207,7 +217,9 @@ func relativeStylePath(stylePath, target string) string {
 var commonStylePattern = regexp.MustCompile(`__COMMON_STYLESHEETS__\s*\[\s*["']([^"']+\.wxss)["']\s*\]\s*=\s*\[`)
 
 func restoreWebviewWXSS(root string) ([]string, error) {
-	chunks, err := filepath.Glob(filepath.Join(root, "*.webview.js"))
+	chunks, err := collectBundleFiles(root, func(lowerBase string) bool {
+		return strings.HasSuffix(lowerBase, ".webview.js")
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -217,57 +229,101 @@ func restoreWebviewWXSS(root string) ([]string, error) {
 
 	styles := map[string]string{}
 	common := map[string]any{}
-	vm := goja.New()
+	vm := newRestoreRuntime()
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(wxmlRestoreTimeout, func() {
+		timedOut.Store(true)
+		vm.Interrupt("WXSS chunk restoration timed out")
+	})
+	defer timer.Stop()
 	if err := vm.Set("__COMMON_STYLESHEETS__", &common); err != nil {
 		return nil, err
 	}
+	noop := vm.ToValue(func(goja.FunctionCall) goja.Value { return goja.Undefined() })
+	callCount := 0
 	callback := func(call goja.FunctionCall) goja.Value {
+		callCount++
 		if len(call.Arguments) < 2 {
-			return goja.Undefined()
+			return noop
 		}
 		stylePath := stylePathFromCall(call)
 		if stylePath == "" {
-			return goja.Undefined()
+			return noop
 		}
 		styles[stylePath] += styleTokensToCSS(resolveStyleTokens(call.Argument(0).Export(), common), stylePath)
-		return goja.Undefined()
+		return noop
 	}
 	if err := vm.Set("setCssToHead", callback); err != nil {
 		return nil, err
 	}
 
-	if runtimePath := filepath.Join(root, "app-wxss.js"); fileExists(runtimePath) {
+	wxssRuntimes, _ := collectBundleFiles(root, isAppWXSSBundle)
+	for _, runtimePath := range wxssRuntimes {
+		if timedOut.Load() {
+			return nil, errors.New("WXSS chunk restoration timed out")
+		}
 		data, err := os.ReadFile(runtimePath)
-		if err == nil && len(data) <= maxRestoreScriptBytes {
-			for _, match := range commonStylePattern.FindAllSubmatchIndex(data, -1) {
-				if len(match) < 4 {
-					continue
+		if err != nil || len(data) > maxRestoreScriptBytes {
+			continue
+		}
+		_, _ = vm.RunString(wrapRestoreScript(string(data)))
+		if timedOut.Load() {
+			return nil, errors.New("WXSS chunk restoration timed out")
+		}
+		for name, value := range common {
+			if _, exists := styles[name]; !exists {
+				styles[name] = styleTokensToCSS(value, name)
+			}
+		}
+		for _, match := range commonStylePattern.FindAllSubmatchIndex(data, -1) {
+			if timedOut.Load() {
+				return nil, errors.New("WXSS chunk restoration timed out")
+			}
+			if len(match) < 4 {
+				continue
+			}
+			name := string(data[match[2]:match[3]])
+			if _, exists := common[name]; exists {
+				continue
+			}
+			openBracket := match[1] - 1
+			closeBracket, ok := matchingDelimiter(string(data), openBracket, '[', ']')
+			if !ok {
+				continue
+			}
+			expression := string(data[match[0]:closeBracket+1]) + ";"
+			if _, err := vm.RunString(expression); err != nil {
+				if timedOut.Load() {
+					return nil, errors.New("WXSS chunk restoration timed out")
 				}
-				name := string(data[match[2]:match[3]])
-				openBracket := match[1] - 1
-				closeBracket, ok := matchingDelimiter(string(data), openBracket, '[', ']')
-				if !ok {
-					continue
-				}
-				expression := string(data[match[0]:closeBracket+1]) + ";"
-				if _, err := vm.RunString(expression); err != nil {
-					continue
-				}
-				value, ok := common[name]
-				if !ok {
-					continue
-				}
+				continue
+			}
+			if value, ok := common[name]; ok {
 				styles[name] += styleTokensToCSS(value, name)
 			}
 		}
 	}
 
 	for _, chunkPath := range chunks {
+		if timedOut.Load() {
+			return nil, errors.New("WXSS chunk restoration timed out")
+		}
 		data, err := os.ReadFile(chunkPath)
 		if err != nil || len(data) > maxRestoreScriptBytes {
 			continue
 		}
+		before := callCount
+		_, _ = vm.RunString(wrapRestoreScript(string(data)))
+		if timedOut.Load() {
+			return nil, errors.New("WXSS chunk restoration timed out")
+		}
+		if callCount > before {
+			continue
+		}
 		for _, start := range wxssCallPattern.FindAllIndex(data, -1) {
+			if timedOut.Load() {
+				return nil, errors.New("WXSS chunk restoration timed out")
+			}
 			openParen := start[1] - 1
 			closeParen, ok := matchingDelimiter(string(data), openParen, '(', ')')
 			if !ok {
@@ -275,9 +331,15 @@ func restoreWebviewWXSS(root string) ([]string, error) {
 			}
 			expression := string(data[start[0]:closeParen+1]) + ";"
 			if _, err := vm.RunString(expression); err != nil {
+				if timedOut.Load() {
+					return nil, errors.New("WXSS chunk restoration timed out")
+				}
 				continue
 			}
 		}
+	}
+	if timedOut.Load() {
+		return nil, errors.New("WXSS chunk restoration timed out")
 	}
 
 	var written []string

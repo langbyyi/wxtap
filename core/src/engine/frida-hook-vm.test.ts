@@ -56,6 +56,19 @@ function parseOffset(offset: number | string): number {
   return typeof offset === "string" ? Number.parseInt(offset, 16) : offset;
 }
 
+class FakeUInt64 {
+  constructor(readonly value: bigint) {}
+
+  and(other: FakeUInt64 | number): FakeUInt64 {
+    const mask = other instanceof FakeUInt64 ? other.value : BigInt(other);
+    return new FakeUInt64(this.value & mask);
+  }
+
+  toNumber(): number {
+    return Number(this.value);
+  }
+}
+
 class FakePointer {
   constructor(readonly address: number) {}
 
@@ -87,6 +100,12 @@ class FakePointer {
 
   readU32(): number {
     return currentRun?.filterValue ?? 0;
+  }
+
+  readU64(): FakeUInt64 {
+    const cap = BigInt(currentRun?.heapCapacity ?? 64);
+    const highBit = (currentRun?.stringMarker ?? 0) < 0 ? (1n << 63n) : 0n;
+    return new FakeUInt64(highBit | cap);
   }
 
   readInt(): number {
@@ -136,6 +155,7 @@ type HookRun = {
   scene: number;
   filterValue: number;
   stringMarker: number;
+  heapCapacity: number;
   moduleQueries: string[];
   attached: { offset: number; handlers: HookHandlers }[];
   replaced: { offset: number; replacement: unknown }[];
@@ -167,6 +187,8 @@ type RunOptions = {
   /** Byte 23 of the launch config's websocket URL string: negative selects the
    * heap-backed string representation instead of the inline one. */
   stringMarker?: number;
+  /** Simulated heap capacity stored in bytes 16..23 of a heap-backed std::string. */
+  heapCapacity?: number;
 };
 
 function runHook(options: RunOptions): HookRun {
@@ -178,6 +200,7 @@ function runHook(options: RunOptions): HookRun {
     scene: options.scene ?? 0,
     filterValue: options.filterValue ?? 0,
     stringMarker: options.stringMarker ?? 0,
+    heapCapacity: options.heapCapacity ?? 64,
     moduleQueries: [],
     attached: [],
     replaced: [],
@@ -241,6 +264,7 @@ function runHook(options: RunOptions): HookRun {
       log: (message: string) => run.logs.push(String(message)),
       error: (message: string) => run.errors.push(String(message)),
     },
+    uint64: (v: string | number) => new FakeUInt64(BigInt(v)),
     send: (message: string) => run.sends.push(String(message)),
   };
 
@@ -421,6 +445,20 @@ describe("Frida hook agent", () => {
     expect(run.strings).toEqual([url]);
     expect(run.sizes).toEqual([url.length]);
     expect(run.writes).toEqual([1101, 1]);
+
+    // Refuse to overflow a heap-backed string whose capacity cannot fit the URL + NUL.
+    const tooSmall = runHook({
+      platform: "windows",
+      arch: "x64",
+      config: table("win", 25710),
+      moduleName: "flue.dll",
+      scene: 1005,
+      stringMarker: -1,
+      heapCapacity: 8,
+    });
+    enterLoadStart(tooSmall);
+    expect(tooSmall.strings).toEqual([]);
+    expect(tooSmall.sends.join("\n")).toContain("[hook:error] unsafe heap std::string capacity");
   });
 
   it("falls back to its built-in table when the placeholder was never replaced", () => {

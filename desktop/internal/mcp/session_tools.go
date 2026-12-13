@@ -114,7 +114,18 @@ func (s *Server) sessionStart(ctx context.Context, args map[string]any) (any, er
 			forcedReinstall = true
 		}
 	case len(entries) == 1:
-		// 唯一连接：引擎默认就锁它，无需显式切换。
+		// 唯一连接：默认由引擎锁定；若此前被显式解锁（locked:false），补锁一次。
+		if locked, hasLocked := entries[0]["locked"].(bool); hasLocked && !locked {
+			if singleID := entryID(entries[0]); singleID > 0 {
+				if _, err := s.appCall(ctx, "miniapp.switch", map[string]any{"id": singleID}); err != nil {
+					out["ok"] = false
+					out["step"] = "miniapp_switch"
+					out["error"] = err.Error()
+					return out, nil
+				}
+				forcedReinstall = true
+			}
+		}
 	default:
 		out["ok"] = false
 		out["step"] = "target"
@@ -266,8 +277,16 @@ var hookAuditObjects = map[string]string{"wxapi": "wxApiAudit", "cloud": "cloudA
 // entryID reads the numeric id of a miniapp.list entry (IPC JSON makes them
 // float64).
 func entryID(entry map[string]any) int {
-	id, _ := entry["id"].(float64)
-	return int(id)
+	switch v := entry["id"].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	default:
+		return 0
+	}
 }
 
 // currentGeneration reads the page generation from the Core; a failed read is
@@ -286,8 +305,9 @@ func (s *Server) currentGeneration(ctx context.Context) int64 {
 // recordInstall pins when this process last (re)installed a hook: the current
 // page generation at that moment.
 func (s *Server) recordInstall(ctx context.Context, hook string) {
+	gen := s.currentGeneration(ctx)
 	s.installMu.Lock()
-	s.installGen[hook] = s.currentGeneration(ctx)
+	s.installGen[hook] = gen
 	s.installMu.Unlock()
 }
 
@@ -300,13 +320,15 @@ func (s *Server) hookAlive(ctx context.Context, hook string) bool {
 	if !ok || s.deps.Core == nil {
 		return false
 	}
+	probeExpr := `(function(){return typeof window.` + object + `==='undefined'?'no':'yes'})()`
+	if answer, err := s.evaluateJSON(ctx, probeExpr, false, nil, 3000); err == nil && answer == "yes" {
+		return true
+	}
 	contextID, err := s.appServiceContextID(ctx)
 	if err != nil {
 		return false
 	}
-	answer, err := s.evaluateJSON(ctx,
-		`(function(){return typeof window.`+object+`==='undefined'?'no':'yes'})()`,
-		false, contextID, 3000)
+	answer, err := s.evaluateJSON(ctx, probeExpr, false, contextID, 3000)
 	return err == nil && answer == "yes"
 }
 
@@ -420,8 +442,23 @@ func (s *Server) attachHealth(ctx context.Context, result any) any {
 	if health == nil {
 		return result
 	}
-	if m, ok := result.(map[string]any); ok {
-		m["capture_health"] = health
+	switch typed := result.(type) {
+	case map[string]any:
+		typed["capture_health"] = health
+	case DrainPage:
+		typed.CaptureHealth = health
+		return typed
+	case *DrainPage:
+		if typed != nil {
+			typed.CaptureHealth = health
+		}
+	case redactedPage:
+		typed.CaptureHealth = health
+		return typed
+	case *redactedPage:
+		if typed != nil {
+			typed.CaptureHealth = health
+		}
 	}
 	return result
 }
@@ -433,7 +470,8 @@ func (s *Server) attachHealth(ctx context.Context, result any) any {
 var healthWatchedTools = map[string]bool{
 	"miniapp_click": true, "miniapp_type": true, "miniapp_navigate": true,
 	"miniapp_evaluate": true, "miniapp_console_log": true, "miniapp_page_stack": true,
-	"miniapp_scroll": true, "miniapp_get_storage": true, "miniapp_get_storage_key": true,
+	"miniapp_scroll": true, "miniapp_a11y_tree": true,
+	"miniapp_get_storage": true, "miniapp_get_storage_key": true,
 	"miniapp_set_storage": true, "miniapp_remove_storage": true, "miniapp_clear_storage": true,
 	"miniapp_cloud_captures": true, "navigator_page_stack": true,
 	"miniapp_call": true,

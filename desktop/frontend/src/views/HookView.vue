@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { backend } from '../api/bridge';
 import PageHeader from '../components/PageHeader.vue';
 import { useEngineStore } from '../stores/engine';
@@ -20,11 +20,13 @@ type Script = {
 };
 
 const store = useEngineStore();
-const connected = computed(() => store.status.miniapp);
+const connected = computed(() => Boolean(store.status.miniapp));
 const scripts = ref<Script[]>([]);
 const search = ref('');
 const loading = ref(false);
 const injecting = ref('');
+let pendingReload = false;
+let loadSeq = 0;
 const error = ref('');
 const scriptDir = ref('');
 const filteredScripts = computed(() => {
@@ -50,12 +52,14 @@ function formatWhen(unix?: number): string {
 }
 
 async function load() {
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
   try {
     // injected / lastRun / stale 全部由后端登记，前端不再自己记忆：
     // 本地标记在小程序重载或注入失败后必然说错话。
     const result = await backend.call<{ scripts?: Script[] }>('hook.list');
+    if (seq !== loadSeq) return;
     scripts.value = (result.scripts ?? []).map((script) => ({
       filename: script.filename,
       global: script.global === true,
@@ -65,9 +69,15 @@ async function load() {
       lastRun: script.lastRun,
     }));
   } catch (value) {
-    error.value = messageOf(value);
+    if (seq === loadSeq) error.value = messageOf(value);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      if (pendingReload && !injecting.value) {
+        pendingReload = false;
+        void load();
+      }
+    }
   }
 }
 
@@ -97,6 +107,7 @@ async function openScriptDir() {
 // 而文件每次注入都是重新从磁盘读的，重注零成本。旧实现注入后把按钮禁用，
 // 用户改完脚本只能重载小程序才能再跑一次。
 async function inject(script: Script) {
+  if (injecting.value) return;
   if (!connected.value) {
     notify('需要先连接小程序才能注入脚本', 'error');
     return;
@@ -112,10 +123,15 @@ async function inject(script: Script) {
   } finally {
     // 成败都回读一次：结局、mtime 与 stale 都由后端登记，前端推一遍就会有两份真相。
     // 回读期间按钮保持「注入中…」，否则这半秒里连点两次会注入两遍。
+    pendingReload = false;
     await load();
     // load() 开头会清掉上一次的错误，本次注入的失败要重新挂上，否则 alert 一闪而过。
     if (failure) error.value = failure;
     injecting.value = '';
+    if (pendingReload) {
+      pendingReload = false;
+      void load();
+    }
   }
 }
 
@@ -128,6 +144,22 @@ async function setGlobal(script: Script) {
     notify(`保存全局设置失败：${messageOf(value)}`, 'error');
   }
 }
+
+watch(
+  () => [store.status.miniapp, store.status.appInfo?.appid ?? '', store.status.generation] as const,
+  ([nowConnected, nowApp, nowGen], [prevConnected, prevApp, prevGen]) => {
+    const disconnected = Boolean(prevConnected && !nowConnected);
+    const switchedApp = prevApp !== '' && nowApp !== prevApp;
+    const reloadedRealm = prevGen !== undefined && prevGen > 0 && nowGen !== undefined && nowGen !== prevGen;
+    if (disconnected || switchedApp || reloadedRealm) {
+      if (loading.value || injecting.value) {
+        pendingReload = true;
+        return;
+      }
+      void load();
+    }
+  },
+);
 
 onMounted(() => {
   void load();
@@ -187,7 +219,7 @@ onMounted(() => {
               class="small"
               type="button"
               :title="connected ? '注入后无法撤回：代码会留在当前页面里，直到小程序重新加载或被切换；届时「已注入」标记也会一并复位' : '需要先连接小程序'"
-              :disabled="!connected || injecting === script.filename"
+              :disabled="!connected || Boolean(injecting) || loading"
               @click="inject(script)"
             >
               {{ injecting === script.filename ? '注入中…' : injectLabel(script) }}

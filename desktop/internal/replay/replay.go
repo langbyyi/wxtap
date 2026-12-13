@@ -88,9 +88,33 @@ func ParseRecord(rec traffic.Record) (Target, error) {
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return Target{}, fmt.Errorf("url must be http(s) with a host, got %q", urlStr)
 	}
+	upperMethod := strings.ToUpper(method)
+	if !isValidHTTPMethod(upperMethod) {
+		return Target{}, fmt.Errorf("invalid http method %q", method)
+	}
 	target.URL = urlStr
-	target.Method = strings.ToUpper(method)
+	target.Method = upperMethod
 	return target, nil
+}
+
+// isValidHTTPMethod accepts RFC 9110 token characters only so crafted payloads
+// cannot smuggle whitespace, quotes or shell metacharacters into Method.
+func isValidHTTPMethod(method string) bool {
+	if method == "" {
+		return false
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+			c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+			c == '`' || c == '|' || c == '~':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // dataBody converts the hook's data field into the raw request body: a JSON

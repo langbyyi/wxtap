@@ -30,7 +30,16 @@ type HookStore struct {
 // NewHookStore keeps scripts at base/hook_scripts and the global list under
 // the config's global_hook_scripts key.
 func NewHookStore(base string) *HookStore {
-	return &HookStore{dir: base, store: NewConfigStore(base)}
+	return NewHookStoreWithConfig(base, nil)
+}
+
+// NewHookStoreWithConfig shares an existing ConfigStore instance so concurrent
+// updates to config.json serialize under one mutex instead of racing.
+func NewHookStoreWithConfig(base string, store *ConfigStore) *HookStore {
+	if store == nil {
+		store = NewConfigStore(base)
+	}
+	return &HookStore{dir: base, store: store}
 }
 
 // ScriptsDir is the writable directory the user drops scripts into. The shell
@@ -101,28 +110,28 @@ func (h *HookStore) SetGlobal(filename string, global bool) error {
 	if !isScriptName(filename) {
 		return fmt.Errorf("invalid hook script name %q", filename)
 	}
-	config, err := h.store.Load()
-	if err != nil {
-		return err
-	}
-	scripts := globalScriptsFrom(config)
-	if global {
-		if !contains(scripts, filename) {
-			scripts = append(scripts, filename)
-		}
-	} else {
-		filtered := scripts[:0]
-		for _, name := range scripts {
-			if name != filename {
-				filtered = append(filtered, name)
+	return h.store.Update(context.Background(), func(config map[string]any) bool {
+		scripts := globalScriptsFrom(config)
+		if global {
+			if !contains(scripts, filename) {
+				scripts = append(scripts, filename)
 			}
+		} else {
+			filtered := make([]string, 0, len(scripts))
+			for _, name := range scripts {
+				if name != filename {
+					filtered = append(filtered, name)
+				}
+			}
+			scripts = filtered
 		}
-		scripts = filtered
-	}
-	config["global_hook_scripts"] = scripts
-	// The store writes the whole config atomically; this path has no request
-	// context of its own, so a background context is the honest choice.
-	return h.store.Save(context.Background(), config)
+		raw := make([]any, len(scripts))
+		for i, name := range scripts {
+			raw[i] = name
+		}
+		config["global_hook_scripts"] = raw
+		return true
+	})
 }
 
 // isScriptName reports whether filename is the shape hook.list can return: a

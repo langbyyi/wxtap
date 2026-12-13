@@ -382,6 +382,7 @@ function selectByOffset(offset: number) {
       ? rowForRid(rid)
       // 没有 rid 的记录只有下标可依据（静态扫描的结果不会被更新帧原地替换）。
       : document.querySelector<HTMLElement>(`[data-testid="cloud-record-${index}"]`);
+    row?.focus?.({ preventScroll: true });
     row?.scrollIntoView?.({ block: 'nearest' });
   });
 }
@@ -510,7 +511,7 @@ async function scan() {
     ridIndex.clear();
     selected.value = undefined;
     addCapture(records);
-    itemQueue.flush();
+    itemQueue.flushAll();
     listTrimmed.value = false;
     notify(`静态扫描完成，发现 ${records.length} 条记录`, 'success');
   } catch (reason) {
@@ -615,7 +616,7 @@ async function replayFunction(target: CloudItem, data: unknown): Promise<unknown
 }
 
 async function exportRecords() {
-  itemQueue.flush();
+  itemQueue.flushAll();
   if (!items.value.length) { error.value = '没有数据可导出'; return; }
   error.value = '';
   exporting.value = true;
@@ -717,7 +718,7 @@ onMounted(async () => {
   try {
     const status = await backend.call<CloudApiStatus>('cloudapi.status');
     if (disposed) return;
-    cloudApiRunning.value = status.running;
+    cloudApiRunning.value = status.running === true;
     if (status.port) cloudApiPort.value = status.port;
   } catch (reason) {
     if (!disposed) error.value = messageOf(reason);

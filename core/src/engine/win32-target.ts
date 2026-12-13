@@ -20,6 +20,16 @@ function isXWeChatRadiumWmpfHostPath(path: unknown): path is string {
     && /\\tencent\\xwechat\\xplugin\\plugins\\radiumwmpf\\/i.test(path.replaceAll("/", "\\"));
 }
 
+function isWeChatXPluginWmpfHostPath(path: unknown): path is string {
+  return typeof path === "string"
+    && /\\tencent\\wechat\\xplugin\\plugins\\wmpfruntime\\/i.test(path.replaceAll("/", "\\"));
+}
+
+function isOfficialWeChatExePath(path: unknown): path is string {
+  return typeof path === "string"
+    && /\\tencent\\wechat\\wechat\.exe$/i.test(path.replaceAll("/", "\\"));
+}
+
 export function isWindowsWeChatProcess(process: ProcessInfo): boolean {
   const name = process.name.toLowerCase();
   if (name === "wechat.exe") return true;
@@ -50,7 +60,7 @@ function findWeChatAncestor(host: ProcessInfo, processesByPID: Map<number, Proce
 }
 
 export function findWindowsWmpfTarget(processes: ProcessInfo[]): WindowsWmpfTarget {
-  const workers = processes.filter((process) => process.name === "WeChatAppEx.exe");
+  const workers = processes.filter((process) => process.name.toLowerCase() === "wechatappex.exe");
   if (workers.length === 0) {
     throw wmpfTargetError("no_host", "未找到微信 WMPF 宿主进程（WeChatAppEx.exe）：请先登录微信，并打开任意小程序后再启动引擎");
   }
@@ -76,6 +86,9 @@ export function findWindowsWmpfTarget(processes: ProcessInfo[]): WindowsWmpfTarg
     const ancestor = findWeChatAncestor(host, processesByPID);
     if (ancestor === undefined) return false;
     if (isXWeChatRadiumWmpfHostPath(host.parameters.path)) return true;
+    if (isWeChatXPluginWmpfHostPath(host.parameters.path) && isOfficialWeChatExePath(ancestor.parameters.path)) {
+      return true;
+    }
     return isWeChatWmpfHostPath(host.parameters.path)
       && weChatInstallRoot(host.parameters.path) === weChatInstallRoot(ancestor.parameters.path);
   });
@@ -84,7 +97,12 @@ export function findWindowsWmpfTarget(processes: ProcessInfo[]): WindowsWmpfTarg
   }
   const parent = candidates[0];
   const executablePath = parent.parameters.path;
-  const versionText = typeof executablePath === "string" ? executablePath.match(/\d+/g)?.at(-1) : undefined;
+  const versionMatches = typeof executablePath === "string"
+    ? [...executablePath.matchAll(/[\\/](\d{4,})(?=[\\/]|$)/g)]
+    : [];
+  const versionText = typeof executablePath === "string"
+    ? (versionMatches.at(-1)?.[1] ?? executablePath.match(/\d+/g)?.at(-1))
+    : undefined;
   const version = versionText === undefined ? NaN : Number.parseInt(versionText, 10);
   if (!Number.isSafeInteger(version) || version <= 0) {
     throw wmpfTargetError("no_version", "无法从微信路径推断 WMPF 构建号：请确认微信安装目录未被移动或改名");

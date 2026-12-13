@@ -86,6 +86,11 @@ function scrollToBottom() {
   el.scrollTo?.({ top: el.scrollHeight });
 }
 
+function jumpToBottom() {
+  pinned.value = true;
+  void nextTick(() => scrollToBottom());
+}
+
 watch(filtered, async () => {
   if (props.paused || !pinned.value) return;
   await nextTick();
@@ -143,7 +148,7 @@ watch(filtered, async () => {
         :data-testid="`bottom-${testId}`"
         class="log-bottom"
         type="button"
-        @click="pinned = true; scrollToBottom()"
+        @click="jumpToBottom"
       >回到底部 ↓</button>
     </div>
     <div v-else-if="total" class="empty-state">

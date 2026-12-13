@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 const (
@@ -154,11 +153,10 @@ func Unpack(data []byte) (map[string][]byte, error) {
 func ExtractTo(outDir string, files map[string][]byte) ([]string, error) {
 	var written []string
 	for name, content := range files {
-		clean := strings.TrimLeft(strings.ReplaceAll(name, "\\", "/"), "/")
-		if clean == "" || strings.Contains(clean, "..") {
+		outPath, err := safeChildPath(outDir, name)
+		if err != nil {
 			continue
 		}
-		outPath := filepath.Join(outDir, filepath.FromSlash(clean))
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
 			return written, err
 		}

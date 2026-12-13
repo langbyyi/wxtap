@@ -29,6 +29,7 @@ type App struct {
 	pollerCancel  context.CancelFunc
 	pollerDone    chan struct{}
 	consoleCancel context.CancelFunc
+	spawnMu       sync.Mutex
 	mu            sync.Mutex
 	// storageUnavailableWarned 记录降级模式（repo == nil）下那条「存储不可用」
 	// warn 是否已经发过。ingestHookBatch 每个 drain tick 被两个 feeder 各调一次，
@@ -36,6 +37,8 @@ type App struct {
 	// 同一次运行里存储始终是不可用状态。由 a.mu 保护（emitLog 会经 wailsContext
 	// 再拿 a.mu，因此必须在锁外发事件）。
 	storageUnavailableWarned bool
+	bgMu                     sync.Mutex
+	bgClosed                 bool
 	bg                       sync.WaitGroup
 	engine                   *engine.Client
 	repo                     *traffic.Repository
@@ -76,6 +79,12 @@ type App struct {
 	// concurrent stages would rebuild each other's staging tree.
 	updateRunningMu sync.Mutex
 	updateRunning   bool
+
+	// autoInjectMu serialises connect/realm-rebuild hook injections so rapid
+	// generation flips run sequentially rather than racing HookInstall/ResetAck.
+	autoInjectMu      sync.Mutex
+	autoInjectRunning bool
+	autoInjectPending bool
 }
 
 // NewApp constructs the application with default storage.
@@ -90,7 +99,13 @@ func NewApp() *App {
 // Long-lived loops (status poller, auto-visit) stay untracked: they end with
 // the app context, not with a single request.
 func (a *App) goBackground(fn func()) {
+	a.bgMu.Lock()
+	if a.bgClosed {
+		a.bgMu.Unlock()
+		return
+	}
 	a.bg.Add(1)
+	a.bgMu.Unlock()
 	go func() {
 		defer a.bg.Done()
 		fn()
@@ -104,8 +119,10 @@ func (a *App) waitBackground() {
 
 // startup is called by Wails when the frontend is ready.
 func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
 	a.ctx = ctx
 	a.wailsReady = true
+	a.mu.Unlock()
 
 	// Diagnostics first: Core stderr and lifecycle events must survive the
 	// process so a failed attach can be investigated afterwards.
@@ -251,6 +268,12 @@ func (a *App) shutdown(context.Context) {
 	if a.audit != nil {
 		a.audit.Close()
 	}
+	if a.navigatorCtl != nil {
+		a.navigatorCtl.StopAutoVisit()
+	}
+	a.bgMu.Lock()
+	a.bgClosed = true
+	a.bgMu.Unlock()
 	a.waitBackground()
 	if a.wxapiFeeder != nil {
 		a.wxapiFeeder.Stop()
@@ -370,28 +393,34 @@ func (a *App) currentEngine() (*engine.Client, error) {
 // the lock (see there). created tells the caller whether this client was just
 // spawned and still needs its callbacks wired.
 func (a *App) ensureEngine() (*engine.Client, bool, error) {
+	a.spawnMu.Lock()
+	defer a.spawnMu.Unlock()
+
+	var victim *engine.Client
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.engine != nil {
-		dropped := false
 		select {
 		case <-a.engine.WaitExited():
-			dropped = true
-		case <-a.engine.Broken():
-			dropped = true
-		default:
-			return a.engine, false, nil
-		}
-		if dropped {
-			// The Broken branch is the zombie: connection torn (a cancelled
-			// write hit the wedge guard) while the process lives on, pinned by
-			// its listening servers. Kill it — a lingering Core would hold the
-			// CDP port and the Frida attach against the replacement.
-			victim := a.engine
+			victim = a.engine
 			a.engine = nil
-			go victim.Shutdown()
+		case <-a.engine.Broken():
+			victim = a.engine
+			a.engine = nil
+		default:
+			client := a.engine
+			a.mu.Unlock()
+			return client, false, nil
 		}
 	}
+	a.mu.Unlock()
+
+	if victim != nil {
+		// Shut down synchronously outside a.mu (OnLog -> emitLog -> wailsContext
+		// re-enters a.mu) so the zombie releases port 9421/CDP and Frida before
+		// the replacement Core process starts.
+		victim.Shutdown()
+	}
+
 	cmd, err := coreCommand()
 	if err != nil {
 		return nil, false, err
@@ -400,7 +429,9 @@ func (a *App) ensureEngine() (*engine.Client, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	a.mu.Lock()
 	a.engine = client
+	a.mu.Unlock()
 	return client, true, nil
 }
 

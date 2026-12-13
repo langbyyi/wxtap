@@ -15,7 +15,9 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 )
@@ -24,6 +26,61 @@ import (
 // project's shaped result is ~60KB, so the bound is about responsiveness, not
 // memory pressure.
 const scanMaxCached = 4
+
+type scanFingerprint struct {
+	valid       bool
+	rootModNano int64
+	dirMaxNano  int64
+	fileMaxNano int64
+	fileCount   int64
+	totalBytes  int64
+}
+
+func normalizeScanDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(filepath.Clean(dir)); err == nil {
+		return abs
+	}
+	return filepath.Clean(dir)
+}
+
+func computeScanFingerprint(dir string) scanFingerprint {
+	rootInfo, err := os.Stat(dir)
+	if err != nil {
+		return scanFingerprint{}
+	}
+	fp := scanFingerprint{
+		valid:       true,
+		rootModNano: rootInfo.ModTime().UnixNano(),
+	}
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if path != dir && (entry.Name() == ".git" || entry.Name() == "node_modules") {
+				return filepath.SkipDir
+			}
+			if info, err := entry.Info(); err == nil {
+				if nano := info.ModTime().UnixNano(); nano > fp.dirMaxNano {
+					fp.dirMaxNano = nano
+				}
+			}
+			return nil
+		}
+		if info, err := entry.Info(); err == nil {
+			fp.fileCount++
+			fp.totalBytes += info.Size()
+			if nano := info.ModTime().UnixNano(); nano > fp.fileMaxNano {
+				fp.fileMaxNano = nano
+			}
+		}
+		return nil
+	})
+	return fp
+}
 
 // scanJob tracks one running scan. Finished jobs leave the registry: their
 // result lives in the cache, which polling reads. A failed job parks its error
@@ -39,9 +96,9 @@ func (j *scanJob) progress() (int, int) {
 }
 
 type scanCacheEntry struct {
-	modTime time.Time
-	payload map[string]any
-	at      time.Time
+	fingerprint scanFingerprint
+	payload     map[string]any
+	at          time.Time
 }
 
 // requestScan runs the accept/poll/cache protocol for one directory and
@@ -49,26 +106,29 @@ type scanCacheEntry struct {
 // synchronous path used to answer, plus "cached":true; an in-flight job
 // answers the async envelope instead.
 func (s *Server) requestScan(dir string) map[string]any {
+	key := normalizeScanDir(dir)
+	currentFP := computeScanFingerprint(key)
+
 	s.scanMu.Lock()
 	if s.scanJobs == nil {
 		s.scanJobs = map[string]*scanJob{}
 		s.scanCache = map[string]*scanCacheEntry{}
 		s.scanSlots = make(chan struct{}, 1)
 	}
-	// 缓存命中：目录 mtime 与上次扫描一致，结果不可能变化。
-	if info, err := os.Stat(dir); err == nil {
-		if entry, ok := s.scanCache[dir]; ok && entry.modTime.Equal(info.ModTime()) {
+	// 缓存命中：目录及子文件指纹与上次扫描一致，结果不可能变化。
+	if currentFP.valid {
+		if entry, ok := s.scanCache[key]; ok && entry.fingerprint == currentFP {
 			s.scanMu.Unlock()
 			payload := cloneScanPayload(entry.payload)
 			payload["cached"] = true
 			return payload
 		}
 	}
-	if job, ok := s.scanJobs[dir]; ok {
+	if job, ok := s.scanJobs[key]; ok {
 		if job.err != nil {
 			payload := map[string]any{"async": true, "task_id": dir, "status": "error", "error": job.err.Error()}
 			// 失败只报一次：下一条同参调用重新受理（重试）。
-			delete(s.scanJobs, dir)
+			delete(s.scanJobs, key)
 			s.scanMu.Unlock()
 			return payload
 		}
@@ -77,17 +137,18 @@ func (s *Server) requestScan(dir string) map[string]any {
 		return map[string]any{"async": true, "task_id": dir, "status": "running", "files_done": done, "files_total": total}
 	}
 	job := &scanJob{}
-	s.scanJobs[dir] = job
+	s.scanJobs[key] = job
 	s.scanMu.Unlock()
 
 	go func() {
 		s.scanSlots <- struct{}{}
 		defer func() { <-s.scanSlots }()
 		// 排队期间同一目录可能已被更早的任务扫完进缓存：直接复用。
+		preFP := computeScanFingerprint(key)
 		s.scanMu.Lock()
-		if info, err := os.Stat(dir); err == nil {
-			if entry, ok := s.scanCache[dir]; ok && entry.modTime.Equal(info.ModTime()) {
-				delete(s.scanJobs, dir)
+		if preFP.valid {
+			if entry, ok := s.scanCache[key]; ok && entry.fingerprint == preFP {
+				delete(s.scanJobs, key)
 				s.scanMu.Unlock()
 				return
 			}
@@ -107,13 +168,11 @@ func (s *Server) requestScan(dir string) map[string]any {
 		payload := shapeScanPayload(dir, scan)
 		payload["cached"] = true
 		s.scanMu.Lock()
-		var modTime time.Time
-		if info, statErr := os.Stat(dir); statErr == nil {
-			modTime = info.ModTime()
-		}
-		s.scanCache[dir] = &scanCacheEntry{modTime: modTime, payload: payload, at: time.Now()}
+		// Store pre-scan fingerprint so edits occurring mid-scan immediately
+		// invalidate the cache on the next request.
+		s.scanCache[key] = &scanCacheEntry{fingerprint: preFP, payload: payload, at: time.Now()}
 		s.evictScanCacheLocked()
-		delete(s.scanJobs, dir)
+		delete(s.scanJobs, key)
 		s.scanMu.Unlock()
 	}()
 
@@ -171,10 +230,11 @@ func shapeScanPayload(dir string, scan ScanResult) map[string]any {
 // scanWaitDone polls a scan job to completion (success or parked failure) in
 // tests.
 func (s *Server) scanWaitDone(dir string, timeout time.Duration) bool {
+	key := normalizeScanDir(dir)
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		s.scanMu.Lock()
-		job, running := s.scanJobs[dir]
+		job, running := s.scanJobs[key]
 		failed := running && job.err != nil
 		s.scanMu.Unlock()
 		if !running || failed {

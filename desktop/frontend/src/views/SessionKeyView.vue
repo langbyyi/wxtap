@@ -91,7 +91,12 @@ async function run() {
       const raw = await wxDecrypt(encryptedData.value, iv.value, sessionKey.value);
       try { result.value = prettyJson(JSON.parse(raw)); } catch { result.value = raw; }
     } else {
-      JSON.parse(plaintext.value);
+      if (!plaintext.value.trim()) throw new WxCryptoError('待加密内容不能为空');
+      try {
+        JSON.parse(plaintext.value);
+      } catch {
+        throw new WxCryptoError('待加密内容必须是合法的 JSON');
+      }
       result.value = await wxEncrypt(plaintext.value, iv.value, sessionKey.value);
     }
     notify(mode.value === 'decrypt' ? '解密成功' : '加密成功', 'success');
@@ -305,7 +310,7 @@ function clearAll() {
         </div>
       </aside>
 
-      <main class="workbench" aria-label="SessionKey 加解密">
+      <div class="workbench" role="region" aria-label="SessionKey 加解密">
         <div class="tool-grid">
           <div class="panel inputs-panel">
             <header class="panel-header">
@@ -345,7 +350,7 @@ function clearAll() {
             </div>
           </div>
         </div>
-      </main>
+      </div>
     </div>
   </section>
 </template>

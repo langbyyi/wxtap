@@ -14,6 +14,7 @@ type Target = { targetId: string; type?: string; url?: string; title?: string };
 type H5Session = { clientId: number; targetId: string; state: 'connecting' | 'connected' | 'closing' | 'closed' | 'error'; active: boolean; error: string; url: string; title: string };
 // version 不再保留：界面从来没有渲染过它，留着只会让人以为在选择器里有构建号。
 type MiniChoice = { appid: string; title: string; targetId: string };
+type MiniappPeer = { id: number; locked: boolean; appid: string; name: string };
 
 const store = useEngineStore();
 const error = ref('');
@@ -22,6 +23,8 @@ const opening = ref(false);
 const electronPath = ref('');
 const electronError = ref('');
 const choices = ref<MiniChoice[]>([]);
+const miniappPeers = ref<MiniappPeer[]>([]);
+const switchingPeer = ref<number | null>(null);
 const selectedApp = ref('');
 const engineUp = computed(() => store.status.frida || store.status.devtools || store.status.miniapp);
 const discoveredTargets = ref<Target[]>([]);
@@ -132,11 +135,11 @@ async function setPausePolicy(enabled: boolean) {
   pausePolicy.value = { ...pausePolicy.value, enabled, known: false, error: '' };
   try {
     const result = await backend.call<PausePolicy>('debugger.pausePolicy', { clientId, enabled });
-    if (revision === pauseRevision) pausePolicy.value = result;
+    if (revision === pauseRevision) pausePolicy.value = { ...emptyPausePolicy(), ...result };
   } catch (reason) {
-    if (revision === pauseRevision) pausePolicy.value = { ...pausePolicy.value, enabled: previousEnabled, error: messageOf(reason) };
+    if (revision === pauseRevision) pausePolicy.value = { ...pausePolicy.value, enabled: previousEnabled, known: false, error: messageOf(reason) };
   } finally {
-    pausePending.value = '';
+    if (revision === pauseRevision) pausePending.value = '';
   }
 }
 const several = computed(() => choices.value.length > 1);
@@ -155,10 +158,12 @@ const browserURL = computed(() => inspectorUrlForTarget(
 
 async function loadTargets() {
   const revision = ++targetsRevision;
+  probePending.value = '';
   targetsKnown.value = false;
   targetError.value = '';
   discoveredTargets.value = [];
   choices.value = [];
+  miniappPeers.value = [];
   targetSourceId.value = null;
   targetOriginId.value = null;
   selectedTargetId.value = '';
@@ -187,9 +192,19 @@ async function loadTargets() {
     // 名字取 Core 解析出的身份（__wxConfig 昵称），不取 CDP 目标标题：后者是
     // WMPF 给 appservice 帧起的壳名（AppIndex / GameIndex），不是小程序名。
     const named = new Map<string, string>();
+    const peers: MiniappPeer[] = [];
     for (const entry of miniapps?.list ?? []) {
       if (entry.appid && entry.name) named.set(entry.appid, entry.name);
+      if (typeof entry.id === 'number' && Number.isSafeInteger(entry.id) && entry.id > 0) {
+        peers.push({
+          id: entry.id,
+          locked: entry.locked === true,
+          appid: entry.appid ?? '',
+          name: entry.name ?? '',
+        });
+      }
     }
+    miniappPeers.value = peers;
     const seen = new Set<string>();
     const next: MiniChoice[] = [];
     for (const target of targets.targets ?? []) {
@@ -227,7 +242,9 @@ async function probeH5(target: Target) {
       url: result.url, title: result.title, readyState: result.readyState, released: result.released };
   } catch (reason) {
     if (revision === targetsRevision) probeMessages.value[target.targetId] = { ok: false, text: messageOf(reason) };
-  } finally { probePending.value = ''; }
+  } finally {
+    if (revision === targetsRevision) probePending.value = '';
+  }
 }
 
 /** 显示名一律走 Core 解析出的身份：status 里的 appInfo 是最新的一份（顶栏用的
@@ -251,6 +268,21 @@ async function refreshStatus() {
 
 function choose(appid: string) {
   selectedApp.value = appid;
+}
+
+async function switchMiniappPeer(id: number) {
+  if (switchingPeer.value !== null || !engineUp.value) return;
+  switchingPeer.value = id;
+  error.value = '';
+  try {
+    await backend.call('miniapp.switch', { id });
+    await Promise.all([loadTargets(), loadPausePolicy()]);
+  } catch (reason) {
+    error.value = messageOf(reason);
+    notify(`切换锁定目标失败：${messageOf(reason)}`, 'error');
+  } finally {
+    switchingPeer.value = null;
+  }
 }
 
 async function loadElectron() {
@@ -305,14 +337,17 @@ watch(targetSourceId, () => {
 });
 watch(engineUp, () => {
   ++pauseRevision;
+  pausePending.value = '';
   pausePolicy.value = emptyPausePolicy();
   void loadPausePolicy();
 });
 watch([engineUp, () => store.status.miniapp], ([up, connected], [, wasConnected]) => {
   if (up && wasConnected && !connected) {
     ++targetsRevision;
+    probePending.value = '';
     discoveredTargets.value = [];
     choices.value = [];
+    miniappPeers.value = [];
     selectedApp.value = '';
     targetsKnown.value = false;
     targetsLoading.value = false;
@@ -338,8 +373,19 @@ watch(() => pausePolicy.value.clientId, (clientId) => {
       <div class="panel-body pause-row">
         <h2>暂停控制</h2>
         <span data-testid="pause-target" :title="pausePolicy.appid">{{ pausePolicy.name || pausePolicy.appid || (pausePolicy.clientId === null ? '未锁定' : `连接 ${pausePolicy.clientId}`) }}</span>
+        <template v-if="miniappPeers.length > 1 || (miniappPeers.length === 1 && pausePolicy.clientId === null && targetSourceId === null)">
+          <button
+            v-for="peer in miniappPeers"
+            :key="peer.id"
+            type="button"
+            class="ghost small"
+            :data-testid="`lock-peer-${peer.id}`"
+            :disabled="switchingPeer !== null || (peer.locked && pausePolicy.clientId === peer.id)"
+            @click="switchMiniappPeer(peer.id)"
+          >{{ peer.locked && pausePolicy.clientId === peer.id ? '已锁定 ' : '锁定 ' }}{{ peer.name || peer.appid || `连接 ${peer.id}` }}</button>
+        </template>
         <span v-if="pausePolicy.known || pausePending || pausePolicy.busy || pausePolicy.error" data-testid="pause-state">{{ pauseStateLabel }}</span>
-        <StateToggle test-id="pause-toggle" :active="pausePolicy.known && pausePolicy.enabled" :aria-pressed="pausePolicy.known ? pausePolicy.enabled : 'mixed'" :pending="pausePending || (pausePolicy.busy ? (pausePolicy.enabled ? 'start' : 'stop') : '')" :disabled="!engineUp || pausePolicy.clientId === null" :start-label="pausePolicy.known ? '跳过全部暂停' : '恢复正常暂停'" stop-label="恢复正常暂停" start-title="仅作用于锁定目标；跳过模式会恢复当前暂停，并跳过 debugger、正常断点和异常暂停。状态未确认时先恢复正常暂停。" stop-title="恢复当前锁定目标的正常断点和异常暂停。" starting-label="正在设置…" stopping-label="正在恢复…" @start="setPausePolicy(pausePolicy.known)" @stop="setPausePolicy(false)" />
+        <StateToggle test-id="pause-toggle" :active="Boolean(pausePolicy.known && pausePolicy.enabled)" :aria-pressed="pausePolicy.known ? pausePolicy.enabled : 'mixed'" :pending="pausePending || (pausePolicy.busy ? (pausePolicy.enabled ? 'start' : 'stop') : '')" :disabled="!engineUp || pausePolicy.clientId === null" :start-label="pausePolicy.known ? '跳过全部暂停' : '恢复正常暂停'" stop-label="恢复正常暂停" start-title="仅作用于锁定目标；跳过模式会恢复当前暂停，并跳过 debugger、正常断点和异常暂停。状态未确认时先恢复正常暂停。" stop-title="恢复当前锁定目标的正常断点和异常暂停。" starting-label="正在设置…" stopping-label="正在恢复…" @start="setPausePolicy(Boolean(pausePolicy.known))" @stop="setPausePolicy(false)" />
       </div>
       <p v-if="pausePolicy.error" data-testid="pause-error" class="error pause-error" role="alert">{{ pausePolicy.error }}</p>
     </div>

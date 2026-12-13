@@ -29,11 +29,11 @@ hook_drain {name, afterSeq, limit, afterUpdateSeq, updateLimit, waitMs}
 
 | 出处 | 字段 | 含义 |
 | --- | --- | --- |
-| `session_status` 的 `capture`，或 `hook_stats {name}` | `pageDroppedRecords` / `pageDroppedUpdates` | 页侧缓冲的累计淘汰：在无人读取之前即被丢弃，永久丢失，库中亦不存在 |
+| `session_status` 的 `capture`（或兼容工具 `hook_stats {name}`） | `pageDroppedRecords` / `pageDroppedUpdates` | 页侧缓冲的累计淘汰：在无人读取之前即被丢弃，永久丢失，库中亦不存在 |
 | 同上 | `dropped` | 含义不同：这些记录已进入 UI 与数据库，仅 poll 路径无法取回 |
-| `session_status` 的 `store`，或 `traffic_stats` | `droppedRecords` / `droppedUpdates` | 两个钩子对应计数的汇总口径 |
+| `session_status` 的 `store`（或兼容工具 `traffic_stats`） | `droppedRecords` / `droppedUpdates` | 两个钩子对应计数的汇总口径 |
 
-`hook_drain` 的返回不含丢弃计数，其字段仅为 `records` / `updates` / `nextSeq` / `nextUpdateSeq` / `hasMore`。
+`hook_drain` 的返回不含丢弃计数，其常规字段为 `records` / `updates` / `nextSeq` / `nextUpdateSeq` / `hasMore`（默认打码时带 `redacted:true`，MCP 启动的采集意外断线时附带 `capture_health`）。
 
 `pageDropped*` 不为 0 时，「流量中不含 session_key」一类结论不成立，必须先说明丢失数量及其时间范围。字段语义的完整定义见 `wxtap://reference/hook-records`。
 
@@ -41,12 +41,12 @@ hook_drain {name, afterSeq, limit, afterUpdateSeq, updateLimit, waitMs}
 
 - `traffic_records {query?, apiType?, status?, appId?, page?, limit?, bodyBytes?, redact?}` — 单页聚合视图：摘要与每条记录截断后的正反文体（二进制内容标注为 binary，不内联），可省去逐条调用 `traffic_get_body` 的往返。URL 与体预览默认打码（`redact:false` 出原值）。`page` 从 1 起（缺省 1），`limit` 缺省 20（上限 50），`bodyBytes` 缺省 2048（上限 16384）；`bodyBytes:0` 返回不含文体的列表。返回里的 `total` 是同一套筛选条件下的总条数，按它算页数；列表**最新在前**，第 1 页就是最近的一批。注意 offset 窗口在捕获进行中会随新记录移动（后面的页整体后移），要**不重不漏**地跟一条记录流请用 `hook_drain` 的 `afterSeq`，不要靠翻页。
 - `traffic_get_body {id, part:"request"|"response", redact?}` — 获取完整文体（`part` 缺省为 `response`）。默认打码；`redact:false` 出库里的原文。超过 256KB 时截断（先打码后截断），并标注 `truncated:true` 与 `totalBytes`（原始长度）。用于检索明文凭据、token、身份证号与内部接口参数。
-- `traffic_stats` — 库大小（`bytes`）、时间范围（`oldestCapturedAt` / `newestCapturedAt`）与过载丢弃计数。引用历史流量前应先核对其时间范围是否覆盖目标区间。
+- `session_status` 的 `store`（或 `-tools=all` 兼容工具 `traffic_stats`） — 库大小（`bytes`）、时间范围（`oldestCapturedAt` / `newestCapturedAt`）与过载丢弃计数。引用历史流量前应先核对其时间范围是否覆盖目标区间。
 
 ## 5. 主动验证
 
-- `wxapi_replay {api_name, options}` — 见 debugging.md 的 JS 求值节：以小程序自身凭据重放任意 wx 调用；`ok` 在本接口边界已归一化：被调调用失败时 `ok` 为 `false`，可据 `ok` 直接判定重放是否成功；`status`（`success` / `fail` / `complete`）与 `error` / `reason` 一并保留。重放本身不进入流量记录。
-- `miniapp_http_request {method, url, headers?, body?, timeout?}` — 向已发现的接口发起请求并可自定义 header 与 body：从流量中提取的 URL 与 token 需经该项验证越权与重放。`wxapi_replay` 不适用于该场景，它仅能重放 wx.* 调用。判读时注意两点：`status` 为 HTTP 状态码（与 `wxapi_replay` 的 `success`/`fail` 同名不同义）；`body` 静默截断至 50000 字符且不带 truncated 标记，大响应的截断部分不可作为结论依据。TLS 校验缺省关闭，自签证书与内网地址可直接访问。
+- `wxapi_replay {api_name, options}` — 见 debugging.md 的 JS 求值节：在小程序运行环境内重放任意 wx 调用（裸调 `wx.request` 不自动附带应用层鉴权头，需从捕获记录复制 `header`）；`ok` 在本接口边界已归一化：被调调用失败时 `ok` 为 `false`，可据 `ok` 直接判定重放是否成功；`status`（`success` / `fail` / `complete`）与 `error` / `reason` 一并保留。重放本身不进入流量记录。
+- `miniapp_http_request {method, url, headers?, body?, timeout?}` — 向已发现的接口发起请求并可自定义 header 与 body：从流量中提取的 URL 与 token 需经该项验证越权与重放。`wxapi_replay` 不适用于该场景，它仅能重放 wx.* 调用。判读时注意两点：`status` 为 HTTP 状态码（与 `wxapi_replay` 的 `success`/`fail` 同名不同义）；`body` 超出 50000 字节时截断并标注 `truncated:true`，大响应的截断部分不可作为结论依据。TLS 校验缺省关闭，自签证书与内网地址可直接访问。
 - `miniapp_cloud_scan` — 静态扫描已加载代码中的云函数、集合与存储引用，产出攻击面清单。
 
 ## 6. 直呼云函数

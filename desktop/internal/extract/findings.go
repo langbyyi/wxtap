@@ -80,7 +80,7 @@ func FindingsFromAnalysis(analysis Analysis, content, file string) []Finding {
 				continue
 			}
 			meta := metadataForFinding(category, value)
-			occurrences := locateFindings(content, value)
+			occurrences := locateFindings(content, value, maxFindingsPerFile)
 			for _, occurrence := range occurrences {
 				if len(findings) >= maxFindingsPerFile {
 					return findings
@@ -227,6 +227,7 @@ func isPlaceholderValue(category, value string) bool {
 
 type findingOccurrence struct {
 	line, column int
+	offset       int
 	snippet      string
 }
 
@@ -258,18 +259,10 @@ func inEncodedRun(content string, occurrence findingOccurrence, value string) bo
 	if content == "" || value == "" {
 		return false
 	}
-	// Byte offset of the match: count back occurrence.line-1 newlines, then
-	// occurrence.column-1 runes into the line. Reconstructing the offset beats
-	// threading it through locateFindings for the one caller that needs it.
-	offset := 0
-	for i, line1 := 1, occurrence.line; i < line1 && offset < len(content); i++ {
-		if next := strings.Index(content[offset:], "\n"); next >= 0 {
-			offset += next + 1
-		} else {
-			offset = len(content)
-		}
+	offset := occurrence.offset
+	if offset < 0 || offset+len(value) > len(content) {
+		return false
 	}
-	offset += len(string([]rune(content[offset:])[:minRunes(occurrence.column-1, content[offset:])]))
 	end := offset + len(value)
 	isB64 := func(b byte) bool {
 		return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '+' || b == '/' || b == '=' || b == '-' || b == '_'
@@ -284,34 +277,23 @@ func inEncodedRun(content string, occurrence findingOccurrence, value string) bo
 	return left+right+len(value) >= encodedRunMinLength
 }
 
-func minRunes(n int, s string) int {
-	if n <= 0 {
-		return 0
-	}
-	count := 0
-	for range s {
-		if count >= n {
-			break
-		}
-		count++
-	}
-	return count
-}
-
-func locateFindings(content, value string) []findingOccurrence {
+func locateFindings(content, value string, maxHits int) []findingOccurrence {
 	if content == "" || value == "" {
 		return []findingOccurrence{{line: 1, column: 1}}
 	}
 	occurrences := make([]findingOccurrence, 0, 1)
 	from := 0
 	for from <= len(content)-len(value) {
+		if maxHits > 0 && len(occurrences) >= maxHits {
+			break
+		}
 		index := strings.Index(content[from:], value)
 		if index < 0 {
 			break
 		}
 		index += from
 		line, column, snippet := locateFindingAt(content, index)
-		occurrences = append(occurrences, findingOccurrence{line: line, column: column, snippet: snippet})
+		occurrences = append(occurrences, findingOccurrence{line: line, column: column, offset: index, snippet: snippet})
 		from = index + len(value)
 	}
 	if len(occurrences) == 0 {
@@ -329,9 +311,35 @@ func locateFindingAt(content string, index int) (int, int, string) {
 	} else {
 		lineEnd += index
 	}
-	snippet := strings.TrimSpace(content[lineStart:lineEnd])
+	rawLine := content[lineStart:lineEnd]
+	snippet := strings.TrimSpace(rawLine)
 	if len(snippet) > 500 {
-		snippet = snippet[:500] + "..."
+		matchOffset := index - lineStart
+		from := matchOffset - 250
+		if from < 0 {
+			from = 0
+		}
+		to := from + 500
+		if to > len(rawLine) {
+			to = len(rawLine)
+			if to-500 >= 0 {
+				from = to - 500
+			}
+		}
+		for from < to && !utf8.RuneStart(rawLine[from]) {
+			from++
+		}
+		for to > from && !utf8.ValidString(rawLine[from:to]) {
+			to--
+		}
+		windowed := strings.TrimSpace(rawLine[from:to])
+		if from > 0 {
+			windowed = "..." + windowed
+		}
+		if to < len(rawLine) {
+			windowed += "..."
+		}
+		snippet = windowed
 	}
 	column := utf8.RuneCountInString(content[lineStart:index]) + 1
 	return line, column, snippet

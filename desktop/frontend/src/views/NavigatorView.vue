@@ -13,7 +13,7 @@ type PageResponse = { pages?: string[]; tab_bar_pages?: string[]; current_route?
 type GuardState = { enabled?: boolean; redirects?: Array<{ type?: string; url?: string; time?: string }> };
 
 const store = useEngineStore();
-const connected = computed(() => store.status.miniapp);
+const connected = computed(() => Boolean(store.status.miniapp));
 const pages = ref<string[]>([]);
 const tabs = ref<string[]>([]);
 const currentRoute = ref('');
@@ -130,8 +130,20 @@ async function loadAutoVisitState() {
   // 不按 connected 提前返回：遍历跑在 shell 里，小程序断连后它可能还在走，
   // 界面必须如实显示（否则会停在「停止访问」或谎报正常）。
   try {
-    const result = await backend.call<{ visiting?: boolean }>('navigator.autoVisitState');
+    const result = await backend.call<{
+      visiting?: boolean;
+      progress?: { done?: number; total?: number; failed?: number; route?: string };
+    }>('navigator.autoVisitState');
+    if (disposed) return;
     autoVisiting.value = result?.visiting === true;
+    if (result?.progress && typeof result.progress.total === 'number' && result.progress.total > 0) {
+      const done = result.progress.done ?? 0;
+      const total = result.progress.total;
+      autoTotal.value = total;
+      autoFailed.value = result.progress.failed ?? 0;
+      autoCurrent.value = result.progress.route ?? '';
+      autoProgress.value = Math.min(100, Math.floor((done * 100) / total));
+    }
   } catch {
     // 回读失败不改变界面：下一次轮询/操作会纠正。
   }
@@ -167,11 +179,15 @@ async function stopAutoVisit() {
 }
 
 async function poll() {
-  if (disposed || pollInFlight || !connected.value) return;
+  if (disposed || pollInFlight) return;
+  if (!connected.value && !autoVisiting.value) return;
   pollInFlight = true;
   try {
-    await refreshCurrentRoute(true);
-    if (guard.value) await loadGuard(true);
+    if (connected.value) {
+      await refreshCurrentRoute(true);
+      if (guard.value) await loadGuard(true);
+    }
+    if (autoVisiting.value) await loadAutoVisitState();
   } finally {
     pollInFlight = false;
   }

@@ -37,18 +37,18 @@ var promptBodies = map[string]string{
 	"wx_traffic_audit": `审计一个小程序的网络与云函数行为。先按 wx_debug_session 的流程建立会话并开启采集，随后：
 1. 在小程序内实际操作（或以 navigator_visit {action:"start"} 遍历路由，以 navigator_visit {action:"state"} 轮询完成）；触发动作后以 hook_drain {name, afterSeq, waitMs} 在服务端等待流量落地，不使用紧密轮询。
 2. hook_drain {name:"wxapi", afterSeq:<游标>} 增量读取记录：records 为请求发起时的记录，updates 为异步调用落定后的结局（status / 返回值 / durationMs）。必须将上一页的 nextUpdateSeq 回填到 afterUpdateSeq 才能继续读取。记录字段 schema 见资源 wxtap://reference/hook-records。
-3. hook_stats {name:"wxapi"}（或 session_status）先读取健康度：pageDroppedRecords / pageDroppedUpdates 不为 0 表示存在记录在无人读取前被永久淘汰，任何「流量中不含 X」的结论都必须先说明丢失数量。
+3. session_status（读取 capture 字段，或兼容工具 hook_stats）先读取健康度：pageDroppedRecords / pageDroppedUpdates 不为 0 表示存在记录在无人读取前被永久淘汰，任何「流量中不含 X」的结论都必须先说明丢失数量。
 4. traffic_records 按 appId / apiType / status 过滤，单页返回摘要与截断后的正反文体；需要某条完整文体时改用 traffic_get_body。检索明文凭据、越权参数与未加密的敏感字段。
-5. wxapi_replay 可以小程序自身凭据重放某个 wx 调用以验证假设；ok 已在接口边界归一化 —— 被调调用失败时 ok 为 false，status（success / fail / complete）与 error 一并保留。
+5. wxapi_replay 可在小程序运行环境内重放某个 wx 调用（注意裸调 wx.request 不会自动附带应用层鉴权头，需从已捕获记录复制 header）；ok 已在接口边界归一化 —— 被调调用失败时 ok 为 false，status（success / fail / complete）与 error 一并保留。
 6. 输出：按接口归纳数据流，标注可疑点（明文敏感信息、无鉴权参数、可重放调用）。`,
 
 	"wx_code_audit": `离线代码审计：反编译 → 检索 → 敏感信息 → 凭据验活。
 1. extract_inventory {dir?, user_dir?} — 三源合并的 appid 清单（status ∈ decompiled | ready | indexed_only；unsupported: true 表示页面模板是微信新版编译模板运行时生成的、WxTap 还原不了，不在可反编译范围内，别对它调 miniapp_decompile），先确定审计目标。
 2. miniapp_decompile {appid} — 该工具不检查反编译状态，重复调用会重新反编译并替换产物目录。
-3. code_projects / code_tree / code_list_dir / paths_get — 取得产物目录的绝对路径。读取反编译产物优先直接访问源码目录；MCP 读取工具用于客户端无文件系统通道的场景。
+3. code_projects / code_tree / code_list_dir — 取得产物目录的绝对路径与结构（code_list_dir / miniapp_read_file / miniapp_search_code 均限制在反编译产物根内）。读取反编译产物优先直接访问源码目录；MCP 读取工具用于客户端无文件系统通道的场景。
 4. miniapp_search_code {root, query, regex} 分主题检索：网络（https://、request）、云函数（callFunction）、加密（encrypt/AES/RSA）、凭据（secret/key/token）、鉴权（login/checkSession）。
-5. miniapp_read_file 读取命中文件以确认上下文；scan_dir 对整个目录执行敏感信息分析。
-6. miniapp_scan_sensitive {appid} — 结构化 findings（severity/confidence/file/line/masked）。该项仅提供静态线索，不验证凭据有效性。
+5. miniapp_read_file 读取命中文件以确认上下文；scan_dir 对整个目录执行敏感信息分析（首次调用异步受理，同参复调轮询进度或读缓存）。
+6. miniapp_scan_sensitive {appid} — 结构化 findings（异步受理/同参轮询，含 severity/confidence/file/line/masked）。该项仅提供静态线索，不验证凭据有效性。
 7. 对疑似有效的 AppID 与 Secret 组合以 ak_verify {mode, access_key, secret_key} 验活：凭据无效（valid:false 与 errcode）属正常结果，仅传输失败才是错误。
 8. 输出：发现清单（位置、证据、建议），静态推测与已验证结论分列标注。`,
 

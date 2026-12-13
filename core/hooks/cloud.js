@@ -169,8 +169,18 @@
 
   var cloudAudit = {
     _hookedClouds: [],   // [{cloud, appId, origMethods}]
+    _proxiedDbs: [],     // [{db, origCol, wrappedCol}]
     _autoHookTimer: null,
     autoHookEnabled: false,
+    _installGen: 0,
+
+    _markHiddenFlag: function(obj, flag) {
+      try {
+        Object.defineProperty(obj, flag, { value: true, configurable: true, enumerable: false, writable: true });
+      } catch (e) {
+        try { obj[flag] = true; } catch (e2) {}
+      }
+    },
 
     // ── 扫描所有 frame，收集所有 wx.cloud 实例 ──
     _findAllFrames: function() {
@@ -291,6 +301,16 @@
       return seq;
     },
 
+    _active: false,
+    _shallowCopy: function(src) {
+      var dst = {};
+      if (!src || typeof src !== 'object') return dst;
+      for (var k in src) {
+        if (Object.prototype.hasOwnProperty.call(src, k)) dst[k] = src[k];
+      }
+      return dst;
+    },
+
     // ── 通用 hook 包装器 ──
     _wrapMethod: function(cloud, method, type, nameExtract, appId, origStore) {
       var orig = cloud[method];
@@ -300,57 +320,156 @@
       if (orig._wxtapHooked) return false;
       origStore[method] = orig.bind(cloud);
       var self = this;
-      cloud[method] = function(options) {
-        options = options || {};
+      var installGen = self._installGen;
+      var isActive = function() { return self._active && self._installGen === installGen; };
+      var wrapped = function(rawOptions) {
+        if (!isActive()) return origStore[method].apply(cloud, arguments);
+        var options = rawOptions || {};
         var callName = nameExtract ? nameExtract(options) : method;
-        var callData = self._safeClone(options);
-        delete callData.success; delete callData.fail; delete callData.complete;
-        delete callData.filePath; delete callData.tempFilePath;
+        var callData = {};
+        if (options && typeof options === 'object') {
+          var optKeys = [];
+          try { optKeys = Object.keys(options); } catch (e) {}
+          for (var ok = 0; ok < optKeys.length; ok++) {
+            var oKey = optKeys[ok];
+            if (oKey === 'success' || oKey === 'fail' || oKey === 'complete' || oKey === 'filePath' || oKey === 'tempFilePath') continue;
+            try { callData[oKey] = self._safeClone(options[oKey]); } catch (e) {}
+          }
+        }
         // The record is built when the call settles, so the call moment has to
         // be captured here or the settled frame reports a ~0ms duration.
         var calledAt = Date.now();
 
         var recorded = false;
-        var hasCb = !!(options.success || options.fail);
-        var origSuccess = options.success;
-        var origFail = options.fail;
+        var origSuccess = typeof options.success === 'function' ? options.success : null;
+        var origFail = typeof options.fail === 'function' ? options.fail : null;
+        var origComplete = typeof options.complete === 'function' ? options.complete : null;
+        var hasCb = !!(origSuccess || origFail || origComplete);
 
-        options.success = function(res) {
-          if (!recorded) { recorded = true; self._record(type, callName, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
-          if (origSuccess) origSuccess(res);
-        };
-        options.fail = function(err) {
-          if (!recorded) { recorded = true; self._record(type, callName, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
-          if (origFail) origFail(err);
-        };
+        // Preserve WeChat's Promise-vs-callback contract: wx.cloud returns
+        // undefined instead of a Promise whenever success/fail/complete exists
+        // on the options argument, so only attach callbacks when the caller
+        // opted into callback mode (and do so on a shallow copy).
+        var passArg = rawOptions;
+        if (hasCb) {
+          var callOpts = self._shallowCopy(options);
+          callOpts.success = function(res) {
+            if (!recorded && isActive()) { recorded = true; self._record(type, callName, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
+            if (origSuccess) origSuccess.call(this, res);
+          };
+          callOpts.fail = function(err) {
+            if (!recorded && isActive()) { recorded = true; self._record(type, callName, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
+            if (origFail) origFail.call(this, err);
+          };
+          callOpts.complete = function(res) {
+            if (!recorded && isActive()) {
+              recorded = true;
+              var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
+              if (/:fail/i.test(errMsg)) {
+                self._record(type, callName, appId, callData, null, 'fail', errMsg, calledAt);
+              } else {
+                self._record(type, callName, appId, callData, self._safeClone(res), 'success', undefined, calledAt);
+              }
+            }
+            if (origComplete) origComplete.call(this, res);
+          };
+          passArg = callOpts;
+        }
 
-        var ret = origStore[method](options);
-        if (!hasCb && ret && typeof ret.then === 'function') {
+        var ret = hasCb
+          ? origStore[method].apply(cloud, [passArg].concat(Array.prototype.slice.call(arguments, 1)))
+          : origStore[method].apply(cloud, arguments);
+        if (ret && typeof ret.then === 'function') {
           ret.then(function(res) {
-            if (!recorded) { recorded = true; self._record(type, callName, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
+            if (!recorded && isActive()) { recorded = true; self._record(type, callName, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
           })['catch'](function(err) {
-            if (!recorded) { recorded = true; self._record(type, callName, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
+            if (!recorded && isActive()) { recorded = true; self._record(type, callName, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
           });
         }
         return ret;
       };
-      cloud[method]._wxtapHooked = true;
+      wrapped._wxtapHooked = true;
+      origStore['__wrapped_' + method] = wrapped;
+      cloud[method] = wrapped;
       return true;
     },
 
     // ── Hook 数据库 ──
     _hookDatabase: function(cloud, appId, origStore) {
       var origDb = cloud.database;
-      if (!origDb) return;
+      if (!origDb || origDb._wxtapHooked) return;
       origStore['database'] = origDb.bind(cloud);
       var self = this;
+      var installGen = self._installGen;
 
-      cloud.database = function(opts) {
-        var db = origStore['database'](opts);
-        if (!db) return db;
+      var wrappedDb = function() {
+        var db = origStore['database'].apply(cloud, arguments);
+        if (!db || !self._active || self._installGen !== installGen) return db;
         self._proxyDbCollection(db, appId);
         return db;
       };
+      self._markHiddenFlag(wrappedDb, '_wxtapHooked');
+      origStore['__wrapped_database'] = wrappedDb;
+      cloud.database = wrappedDb;
+    },
+
+    _proxyQuery: function(q, collName, appId, queryMeta) {
+      if (!q || (typeof q !== 'object' && typeof q !== 'function') || Object.prototype.hasOwnProperty.call(q, '_wxtapQueryProxied')) return q;
+      this._markHiddenFlag(q, '_wxtapQueryProxied');
+      var self = this;
+      var box = { __wxtapMetaBox: true, current: queryMeta || null };
+      ['get', 'update', 'remove', 'count'].forEach(function(m) {
+        if (typeof q[m] === 'function') {
+          self._wrapTerminal(q, m, null, collName, appId, box);
+        }
+      });
+      ['where', 'orderBy', 'limit', 'skip', 'field'].forEach(function(builder) {
+        if (typeof q[builder] !== 'function' || Object.prototype.hasOwnProperty.call(q[builder], '_wxtapHooked')) return;
+        var origBuilder = q[builder];
+        var wrappedBuilder = function() {
+          var receiver = this || q;
+          var next = origBuilder.apply(receiver, arguments);
+          var nextMeta = box.current ? self._shallowCopy(box.current) : {};
+          if (builder === 'where') nextMeta.where = self._safeClone(arguments[0]);
+          else if (builder === 'orderBy') nextMeta.orderBy = [arguments[0], arguments[1]];
+          else if (builder === 'limit') nextMeta.limit = arguments[0];
+          else if (builder === 'skip') nextMeta.skip = arguments[0];
+          else if (builder === 'field') nextMeta.field = self._safeClone(arguments[0]);
+          if (next === receiver || next === q) {
+            box.current = nextMeta;
+            return next;
+          }
+          return self._proxyQuery(next, collName, appId, nextMeta);
+        };
+        self._markHiddenFlag(wrappedBuilder, '_wxtapHooked');
+        try { q[builder] = wrappedBuilder; } catch (e) {}
+      });
+      return q;
+    },
+
+    _proxyAggregate: function(agg, collName, appId) {
+      if (!agg || (typeof agg !== 'object' && typeof agg !== 'function') || Object.prototype.hasOwnProperty.call(agg, '_wxtapAggProxied')) return agg;
+      this._markHiddenFlag(agg, '_wxtapAggProxied');
+      var self = this;
+      if (typeof agg.end === 'function') {
+        self._wrapTerminal(agg, 'end', 'db.aggregate', collName, appId);
+      }
+      [
+        'addFields', 'bucket', 'bucketAuto', 'count', 'geoNear', 'group',
+        'limit', 'lookup', 'match', 'project', 'replaceRoot', 'sample',
+        'skip', 'sort', 'sortByCount', 'unwind'
+      ].forEach(function(stage) {
+        if (typeof agg[stage] !== 'function' || Object.prototype.hasOwnProperty.call(agg[stage], '_wxtapHooked')) return;
+        var origStage = agg[stage];
+        var wrappedStage = function() {
+          var receiver = this || agg;
+          var next = origStage.apply(receiver, arguments);
+          return self._proxyAggregate(next, collName, appId);
+        };
+        self._markHiddenFlag(wrappedStage, '_wxtapHooked');
+        try { agg[stage] = wrappedStage; } catch (e) {}
+      });
+      return agg;
     },
 
     _proxyDbCollection: function(db, appId) {
@@ -358,98 +477,121 @@
       if (!origCol) return;
       // Miniapps re-acquire the database handle per operation; proxying the
       // same instance twice would capture every terminal call twice.
-      if (db._wxtapDbProxied) return;
-      db._wxtapDbProxied = true;
+      if (Object.prototype.hasOwnProperty.call(db, '_wxtapDbProxied')) return;
+      this._markHiddenFlag(db, '_wxtapDbProxied');
       var self = this;
+      var installGen = self._installGen;
 
-      db.collection = function(collName) {
-        var col = origCol.call(db, collName);
-        if (!col) return col;
+      var wrappedCol = function(collName) {
+        var receiver = this || db;
+        var col = origCol.call(receiver, collName);
+        if (!col || !self._active || self._installGen !== installGen) return col;
+        if (Object.prototype.hasOwnProperty.call(col, '_wxtapColProxied')) return col;
+        self._markHiddenFlag(col, '_wxtapColProxied');
 
-        // Hook 终端操作
-        ['add', 'get', 'update', 'remove', 'count'].forEach(function(m) {
-          if (col[m]) self._wrapTerminal(col, m, 'db.' + m, collName, appId);
-        });
+        // Hook 终端操作及链式 Query 构建器
+        if (typeof col.add === 'function') self._wrapTerminal(col, 'add', 'db.add', collName, appId);
+        self._proxyQuery(col, collName, appId, null);
 
         // Hook doc()
-        if (col.doc) {
-          var origDoc = col.doc.bind(col);
-          col.doc = function(docId) {
-            var ref = origDoc(docId);
+        if (typeof col.doc === 'function' && !Object.prototype.hasOwnProperty.call(col.doc, '_wxtapHooked')) {
+          var origDoc = col.doc;
+          var wrappedDoc = function(docId) {
+            var ref = origDoc.call(this || col, docId);
             if (!ref) return ref;
             ['get', 'update', 'set', 'remove'].forEach(function(m) {
-              if (ref[m]) self._wrapTerminal(ref, m, 'db.doc.' + m, collName + '/' + docId, appId);
+              if (typeof ref[m] === 'function') self._wrapTerminal(ref, m, 'db.doc.' + m, collName + '/' + docId, appId);
             });
             return ref;
           };
+          self._markHiddenFlag(wrappedDoc, '_wxtapHooked');
+          try { col.doc = wrappedDoc; } catch (e) {}
         }
 
-        // Hook where()
-        if (col.where) {
-          var origWhere = col.where.bind(col);
-          col.where = function(cond) {
-            var q = origWhere(cond);
-            if (!q) return q;
-            ['get', 'update', 'remove', 'count'].forEach(function(m) {
-              if (q[m]) self._wrapTerminal(q, m, 'db.where.' + m, collName, appId, { where: self._safeClone(cond) });
-            });
-            return q;
+        // Hook aggregate() 及管道阶段
+        if (typeof col.aggregate === 'function' && !Object.prototype.hasOwnProperty.call(col.aggregate, '_wxtapHooked')) {
+          var origAgg = col.aggregate;
+          var wrappedAgg = function() {
+            var agg = origAgg.apply(this || col, arguments);
+            return self._proxyAggregate(agg, collName, appId);
           };
-        }
-
-        // Hook aggregate()
-        if (col.aggregate) {
-          var origAgg = col.aggregate.bind(col);
-          col.aggregate = function() {
-            var agg = origAgg();
-            if (!agg || !agg.end) return agg;
-            self._wrapTerminal(agg, 'end', 'db.aggregate', collName, appId);
-            return agg;
-          };
+          self._markHiddenFlag(wrappedAgg, '_wxtapHooked');
+          try { col.aggregate = wrappedAgg; } catch (e) {}
         }
 
         return col;
       };
+      db.collection = wrappedCol;
+      this._proxiedDbs.push({ db: db, origCol: origCol, wrappedCol: wrappedCol });
     },
 
     // 包装一个终端方法（支持 callback + promise）
     _wrapTerminal: function(obj, method, type, name, appId, extraData) {
-      if (obj[method] && obj[method]._wxtapHooked) return;
-      var orig = obj[method].bind(obj);
+      if (obj[method] && Object.prototype.hasOwnProperty.call(obj[method], '_wxtapHooked')) return;
+      var orig = obj[method];
       var self = this;
-      obj[method] = function(opts) {
-        opts = opts || {};
-        var callData = extraData ? self._safeClone(extraData) : {};
+      var installGen = self._installGen;
+      var isActive = function() { return self._active && self._installGen === installGen; };
+      var wrappedTerminal = function(rawOpts) {
+        var receiver = this || obj;
+        if (!isActive()) return orig.apply(receiver, arguments);
+        var opts = rawOpts || {};
+        var resolvedExtra = (extraData && typeof extraData === 'object' && Object.prototype.hasOwnProperty.call(extraData, '__wxtapMetaBox'))
+          ? extraData.current
+          : extraData;
+        var resolvedType = type || ((resolvedExtra ? 'db.where.' : 'db.') + method);
+        var callData = resolvedExtra ? self._safeClone(resolvedExtra) : {};
         if (opts.data) callData.data = self._safeClone(opts.data);
         // Same reason as _wrapMethod: the record is written at the settle
         // point, so the call moment is captured here.
         var calledAt = Date.now();
 
         var recorded = false;
-        var hasCb = !!(opts.success || opts.fail);
-        var origSuccess = opts.success;
-        var origFail = opts.fail;
+        var origSuccess = typeof opts.success === 'function' ? opts.success : null;
+        var origFail = typeof opts.fail === 'function' ? opts.fail : null;
+        var origComplete = typeof opts.complete === 'function' ? opts.complete : null;
+        var hasCb = !!(origSuccess || origFail || origComplete);
 
-        opts.success = function(res) {
-          if (!recorded) { recorded = true; self._record(type, name, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
-          if (origSuccess) origSuccess(res);
-        };
-        opts.fail = function(err) {
-          if (!recorded) { recorded = true; self._record(type, name, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
-          if (origFail) origFail(err);
-        };
+        var passArg = rawOpts;
+        if (hasCb) {
+          var callOpts = self._shallowCopy(opts);
+          callOpts.success = function(res) {
+            if (!recorded && isActive()) { recorded = true; self._record(resolvedType, name, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
+            if (origSuccess) origSuccess.call(this, res);
+          };
+          callOpts.fail = function(err) {
+            if (!recorded && isActive()) { recorded = true; self._record(resolvedType, name, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
+            if (origFail) origFail.call(this, err);
+          };
+          callOpts.complete = function(res) {
+            if (!recorded && isActive()) {
+              recorded = true;
+              var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
+              if (/:fail/i.test(errMsg)) {
+                self._record(resolvedType, name, appId, callData, null, 'fail', errMsg, calledAt);
+              } else {
+                self._record(resolvedType, name, appId, callData, self._safeClone(res), 'success', undefined, calledAt);
+              }
+            }
+            if (origComplete) origComplete.call(this, res);
+          };
+          passArg = callOpts;
+        }
 
-        var ret = orig(opts);
-        if (!hasCb && ret && typeof ret.then === 'function') {
+        var ret = hasCb
+          ? orig.apply(receiver, [passArg].concat(Array.prototype.slice.call(arguments, 1)))
+          : orig.apply(receiver, arguments);
+        if (ret && typeof ret.then === 'function') {
           ret.then(function(res) {
-            if (!recorded) { recorded = true; self._record(type, name, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
+            if (!recorded && isActive()) { recorded = true; self._record(resolvedType, name, appId, callData, self._safeClone(res), 'success', undefined, calledAt); }
           })['catch'](function(err) {
-            if (!recorded) { recorded = true; self._record(type, name, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
+            if (!recorded && isActive()) { recorded = true; self._record(resolvedType, name, appId, callData, null, 'fail', err ? (err.errMsg || JSON.stringify(err)) : 'unknown', calledAt); }
           });
         }
         return ret;
       };
-      obj[method]._wxtapHooked = true;
+      this._markHiddenFlag(wrappedTerminal, '_wxtapHooked');
+      try { obj[method] = wrappedTerminal; } catch (e) {}
     },
 
     // ── 已知方法的类型和名称提取器 ──
@@ -462,7 +604,26 @@
       'callContainer':    { type: 'container', ne: function(o) { return o.path || 'callContainer'; } },
       'connectContainer': { type: 'container', ne: function(o) { return 'connectContainer: ' + (o.service || ''); } }
     },
-    _skipProps: { 'init':1, 'database':1, 'CloudID':1, 'constructor':1, 'prototype':1, '__proto__':1 },
+    _skipProps: { 'init':1, 'database':1, 'Cloud':1, 'CloudID':1, 'CDN':1, 'constructor':1, 'prototype':1, '__proto__':1 },
+
+    _hookCloudConstructor: function(cloud, appId, origStore) {
+      var OrigCloud = cloud && cloud.Cloud;
+      if (typeof OrigCloud !== 'function' || OrigCloud._wxtapHooked) return;
+      var self = this;
+      origStore['Cloud'] = OrigCloud;
+      var WrappedCloud = function(opts) {
+        var inst = new OrigCloud(opts);
+        if (self._active && inst) {
+          var instAppId = (opts && (opts.resourceAppid || opts.appid)) || appId;
+          self._hookOneCloud(inst, instAppId);
+        }
+        return inst;
+      };
+      WrappedCloud.prototype = OrigCloud.prototype;
+      WrappedCloud._wxtapHooked = true;
+      origStore['__wrapped_Cloud'] = WrappedCloud;
+      try { cloud.Cloud = WrappedCloud; } catch (e) {}
+    },
 
     // ── 对一个 cloud 实例安装全部 hook ──
     _hookOneCloud: function(cloud, appId) {
@@ -482,7 +643,8 @@
 
       for (var i = 0; i < keys.length; i++) {
         var k = keys[i];
-        if (this._skipProps[k] || k.charAt(0) === '_') continue;
+        var firstCh = k.charAt(0);
+        if (this._skipProps[k] || firstCh === '_' || (firstCh >= 'A' && firstCh <= 'Z')) continue;
         try { if (typeof cloud[k] !== 'function') continue; } catch(e) { continue; }
 
         var known = this._knownMethods[k];
@@ -494,8 +656,9 @@
         }
       }
 
-      // 数据库特殊处理
+      // 数据库与多环境 Cloud 构造器特殊处理
       this._hookDatabase(cloud, appId, origStore);
+      this._hookCloudConstructor(cloud, appId, origStore);
 
       this._hookedClouds.push({ cloud: cloud, appId: appId, origMethods: origStore });
       return hookedList;
@@ -527,6 +690,10 @@
 
     // ── 公开 API ──
     installHook: function() {
+      if (!this._active) {
+        this._installGen += 1;
+        this._active = true;
+      }
       var newApps = this.autoHookScan();
       this._hookBridge();
 
@@ -534,6 +701,7 @@
       this._directHookWxCloud();
 
       if (this._hookedClouds.length === 0 && !this._bridgeHooked && !this._directHooked) {
+        this._active = false;
         return { ok: false, reason: 'wx.cloud not available in any frame' };
       }
       // 启动自动扫描定时器（每 3 秒扫描新 frame）
@@ -549,6 +717,7 @@
 
     // 直接 hook wx.cloud 核心方法，不依赖 frame 扫描
     _directHooked: false,
+    _directOrigs: [],
     _directHookWxCloud: function() {
       if (this._directHooked) return;
       var self = this;
@@ -567,41 +736,71 @@
           // again would record every call twice.
           if (wx.cloud[method]._wxtapHooked) return;
           var orig = wx.cloud[method];
-          wx.cloud[method] = function(options) {
-            options = options || {};
+          var installGen = self._installGen;
+          var isActive = function() { return self._active && self._installGen === installGen; };
+          var wrapped = function(rawOptions) {
+            if (!isActive()) return orig.apply(wx.cloud, arguments);
+            var options = rawOptions || {};
             var callName = nameExtract(options);
-            var callData = self._safeClone(options);
-            delete callData.success; delete callData.fail; delete callData.complete;
+            var callData = {};
+            if (options && typeof options === 'object') {
+              var optKeys = [];
+              try { optKeys = Object.keys(options); } catch (e) {}
+              for (var ok = 0; ok < optKeys.length; ok++) {
+                var oKey = optKeys[ok];
+                if (oKey === 'success' || oKey === 'fail' || oKey === 'complete' || oKey === 'filePath' || oKey === 'tempFilePath') continue;
+                try { callData[oKey] = self._safeClone(options[oKey]); } catch (e) {}
+              }
+            }
 
             var seq = self._record(type, callName, appId, callData, null, 'pending');
 
-            var origSuccess = options.success;
-            var origFail = options.fail;
-            if (origSuccess) {
-              options.success = function(res) {
-                settleBySeq(seq, 'success', self._safeClone(res), undefined);
-                origSuccess(res);
+            var origSuccess = typeof options.success === 'function' ? options.success : null;
+            var origFail = typeof options.fail === 'function' ? options.fail : null;
+            var origComplete = typeof options.complete === 'function' ? options.complete : null;
+            var hasCb = !!(origSuccess || origFail || origComplete);
+
+            var passArg = rawOptions;
+            if (hasCb) {
+              var callOpts = self._shallowCopy(options);
+              callOpts.success = function(res) {
+                if (isActive()) settleIfPending(seq, 'success', self._safeClone(res), undefined);
+                if (origSuccess) origSuccess.call(this, res);
               };
-            }
-            if (origFail) {
-              options.fail = function(err) {
-                settleBySeq(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
-                origFail(err);
+              callOpts.fail = function(err) {
+                if (isActive()) settleIfPending(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
+                if (origFail) origFail.call(this, err);
               };
+              callOpts.complete = function(res) {
+                if (isActive()) {
+                  var errMsg = res && typeof res.errMsg === 'string' ? res.errMsg : '';
+                  if (/:fail/i.test(errMsg)) {
+                    settleIfPending(seq, 'fail', undefined, errMsg);
+                  } else {
+                    settleIfPending(seq, 'success', self._safeClone(res), undefined);
+                  }
+                }
+                if (origComplete) origComplete.call(this, res);
+              };
+              passArg = callOpts;
             }
 
-            var ret = orig.call(wx.cloud, options);
+            var ret = hasCb
+              ? orig.apply(wx.cloud, [passArg].concat(Array.prototype.slice.call(arguments, 1)))
+              : orig.apply(wx.cloud, arguments);
 
             if (ret && typeof ret.then === 'function') {
               ret.then(function(res) {
-                settleIfPending(seq, 'success', self._safeClone(res), undefined);
+                if (isActive()) settleIfPending(seq, 'success', self._safeClone(res), undefined);
               })['catch'](function(err) {
-                settleIfPending(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
+                if (isActive()) settleIfPending(seq, 'fail', undefined, err ? (err.errMsg || JSON.stringify(err)) : 'unknown');
               });
             }
             return ret;
           };
-          wx.cloud[method]._wxtapHooked = true;
+          wrapped._wxtapHooked = true;
+          wx.cloud[method] = wrapped;
+          self._directOrigs.push({ target: wx.cloud, method: method, orig: orig, wrapped: wrapped });
         };
 
         _hookOne('callFunction', 'function', function(o) { return o.name || 'unknown'; });
@@ -632,27 +831,56 @@
     },
 
     uninstallHook: function() {
+      this._active = false;
+      this._installGen += 1;
       this.stopAutoHook();
+      for (var pi = 0; pi < this._proxiedDbs.length; pi++) {
+        var pd = this._proxiedDbs[pi];
+        try {
+          if (pd.db.collection === pd.wrappedCol) pd.db.collection = pd.origCol;
+          delete pd.db._wxtapDbProxied;
+        } catch(e) {}
+      }
+      this._proxiedDbs = [];
       for (var i = 0; i < this._hookedClouds.length; i++) {
         var entry = this._hookedClouds[i];
         try {
           for (var m in entry.origMethods) {
-            try { entry.cloud[m] = entry.origMethods[m]; } catch(e) {}
+            if (m.indexOf('__wrapped_') === 0) continue;
+            try {
+              var wrappedFn = entry.origMethods['__wrapped_' + m];
+              if (!wrappedFn || entry.cloud[m] === wrappedFn) {
+                entry.cloud[m] = entry.origMethods[m];
+              }
+            } catch(e) {}
           }
         } catch(e) {}
       }
       this._hookedClouds = [];
-      // Restore the bridge wrapper as well: leaving it installed kept
-      // capturing after cloud.stop, and the next start re-drained those
-      // stopped-period records as fresh traffic.
-      if (this._bridgeTarget) {
+      for (var di = 0; di < this._directOrigs.length; di++) {
+        var d = this._directOrigs[di];
         try {
-          this._bridgeTarget.bridge.invoke = this._bridgeTarget.origInvoke;
-          delete this._bridgeTarget.bridge._cloudAuditHooked;
+          if (d.target[d.method] === d.wrapped) d.target[d.method] = d.orig;
         } catch(e) {}
-        this._bridgeTarget = null;
-        this._bridgeHooked = false;
       }
+      this._directOrigs = [];
+      this._directHooked = false;
+      // Restore bridge wrappers across all frames without clobbering an outer
+      // wrapper (e.g. wxapi) installed after us: if an outer wrapper sits on
+      // top, mark this bridge target inactive so it passes straight through.
+      for (var bi = 0; bi < this._bridgeTargets.length; bi++) {
+        var bt = this._bridgeTargets[bi];
+        bt.active = false;
+        try {
+          delete bt.bridge._cloudAuditHooked;
+          if (bt.bridge.invoke === bt.wrappedInvoke) {
+            bt.bridge.invoke = bt.origInvoke;
+          }
+        } catch(e) {}
+      }
+      this._bridgeTargets = [];
+      this._bridgeTarget = null;
+      this._bridgeHooked = false;
     },
 
     getHookedCalls: function() {
@@ -732,23 +960,49 @@
       }
       var result = [];
       for (var key in found) {
-        var displayName = key.indexOf(':') === -1 ? key : key.substring(key.indexOf(':') + 1);
-        result.push({ name: displayName, type: found[key].type, appId: found[key].appId || '', params: found[key].params, count: found[key].count });
+        result.push({ name: found[key].name, type: found[key].type, appId: found[key].appId || '', params: found[key].params, count: found[key].count });
       }
       return result;
     },
 
+    _sliceBalancedObject: function(src, openIndex, maxLen) {
+      var limit = Math.min(openIndex + maxLen, src.length);
+      var depth = 0;
+      var quote = '';
+      for (var idx = openIndex; idx < limit; idx++) {
+        var ch = src.charAt(idx);
+        if (quote) {
+          if (ch === '\\') { idx++; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === '\'' || ch === '`') { quote = ch; continue; }
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) return src.substring(openIndex, idx + 1);
+        }
+      }
+      return src.substring(openIndex, limit);
+    },
+
     _extractCalls: function(src, found, appId) {
-      var re = /callFunction\s*\(\s*\{[^}]{0,500}?name\s*:\s*["']([^"']+)["']/g;
+      var re = /callFunction\s*\(\s*\{/g;
       var m;
       while ((m = re.exec(src)) !== null) {
-        var key = 'fn:' + m[1];
-        if (!found[key]) found[key] = { type: 'function', appId: appId, params: [], count: 0 };
+        var openBrace = m.index + m[0].length - 1;
+        var objText = this._sliceBalancedObject(src, openBrace, 1500);
+        var nm = objText.match(/\bname\s*:\s*["']([^"']+)["']/);
+        if (!nm) continue;
+        var key = (appId || '') + ':fn:' + nm[1];
+        if (!found[key]) found[key] = { name: nm[1], type: 'function', appId: appId, params: [], count: 0 };
         found[key].count++;
-        var after = src.substring(m.index, Math.min(m.index + 600, src.length));
-        var dm = after.match(/data\s*:\s*\{([^}]{1,400})\}/);
+        var dm = objText.match(/\bdata\s*:\s*\{/);
         if (dm) {
-          var fields = dm[1].match(/(\w+)\s*:/g);
+          var dataStart = objText.indexOf('{', dm.index);
+          var dataObj = this._sliceBalancedObject(objText, dataStart, 600);
+          var inner = dataObj.slice(1, -1);
+          var fields = inner.match(/([A-Za-z_$][\w$]*)\s*:/g);
           if (fields) {
             for (var i = 0; i < fields.length; i++) {
               var fn = fields[i].replace(/\s*:$/, '');
@@ -764,10 +1018,13 @@
       var re = /\.collection\s*\(\s*["']([^"']+)["']\s*\)/g;
       var m;
       while ((m = re.exec(src)) !== null) {
-        var key = 'db:' + m[1];
-        if (!found[key]) found[key] = { type: 'database', appId: appId, params: [], count: 0 };
+        var key = (appId || '') + ':db:' + m[1];
+        if (!found[key]) found[key] = { name: m[1], type: 'database', appId: appId, params: [], count: 0 };
         found[key].count++;
-        var after = src.substring(m.index, Math.min(m.index + 300, src.length));
+        var semi = src.indexOf(';', m.index);
+        var endBound = Math.min(m.index + 300, src.length);
+        if (semi !== -1 && semi < endBound) endBound = semi;
+        var after = src.substring(m.index, endBound);
         ['add','get','update','remove','count','aggregate','doc','where'].forEach(function(op) {
           if (after.indexOf('.' + op + '(') !== -1 && found[key].params.indexOf(op) === -1)
             found[key].params.push(op);
@@ -776,13 +1033,14 @@
     },
 
     _extractFileOps: function(src, found, appId) {
-      ['uploadFile','downloadFile','deleteFile','getTempFileURL'].forEach(function(m) {
-        if (src.indexOf(m) !== -1) {
-          var key = 'storage:' + m;
-          if (!found[key]) found[key] = { type: 'storage', appId: appId, params: [], count: 0 };
-          found[key].count++;
-        }
-      });
+      var re = /(?:wx\.)?cloud\.(uploadFile|downloadFile|deleteFile|getTempFileURL)\s*\(/g;
+      var m;
+      while ((m = re.exec(src)) !== null) {
+        var opName = m[1];
+        var key = (appId || '') + ':storage:' + opName;
+        if (!found[key]) found[key] = { name: opName, type: 'storage', appId: appId, params: [], count: 0 };
+        found[key].count++;
+      }
     },
 
     // ── 手动调用云函数 ──
@@ -818,8 +1076,12 @@
           name: name, data: data || {},
           success: function(res) {
             clearTimeout(t);
-            try { resolve({ ok: true, status: 'success', result: JSON.parse(JSON.stringify(res && res.result ? res.result : res)) }); }
-            catch(e) { resolve({ ok: true, status: 'success', result: String(res) }); }
+            var payload = (res && typeof res === 'object' && ('result' in res)) ? res.result : res;
+            try {
+              resolve({ ok: true, status: 'success', result: payload === undefined ? null : JSON.parse(JSON.stringify(payload)) });
+            } catch(e) {
+              resolve({ ok: true, status: 'success', result: String(payload) });
+            }
           },
           fail: function(err) {
             clearTimeout(t);
@@ -832,8 +1094,8 @@
     // ── Hook WeixinJSBridge.invoke 捕获底层 operateWXData 调用 ──
     _bridgeHooked: false,
     _bridgeTarget: null,
+    _bridgeTargets: [],
     _hookBridge: function() {
-      if (this._bridgeHooked) return;
       var self = this;
       var frames = this._findAllFrames();
       for (var fi = 0; fi < frames.length; fi++) {
@@ -842,30 +1104,36 @@
           var bridge = f.WeixinJSBridge;
           if (!bridge || !bridge.invoke || bridge._cloudAuditHooked) continue;
           bridge._cloudAuditHooked = true;
-          var origInvoke = bridge.invoke;
-          this._bridgeTarget = { bridge: bridge, origInvoke: origInvoke };
-          bridge.invoke = function(method, params, callback) {
-            if (method === 'operateWXData' || method === 'operateCloudFunction') {
-              var callData = self._safeClone(params || {});
-              var appId = callData.app_id || callData.appId || '';
-              var apiName = '';
-              try {
-                var d = typeof callData.data === 'string' ? JSON.parse(callData.data) : callData.data;
-                apiName = d.api_name || d.name || method;
-              } catch(e) { apiName = method; }
+          (function(b) {
+            var origInvoke = b.invoke;
+            var target = { bridge: b, origInvoke: origInvoke, wrappedInvoke: null, active: true };
+            var wrappedInvoke = function(method, params, callback) {
+              if (target.active && self._active && (method === 'operateWXData' || method === 'operateCloudFunction')) {
+                var callData = self._safeClone(params || {});
+                var appId = callData.app_id || callData.appId || '';
+                var apiName = '';
+                try {
+                  var d = typeof callData.data === 'string' ? JSON.parse(callData.data) : callData.data;
+                  apiName = d.api_name || d.name || method;
+                } catch(e) { apiName = method; }
 
-              // The bridge records when the platform answers, so the invoke
-              // moment is what the frame's duration has to be measured from.
-              var calledAt = Date.now();
-              var wrappedCb = function(res) {
-                self._record('function', apiName, appId, callData, self._safeClone(res), 'success', undefined, calledAt);
-                if (callback) callback(res);
-              };
-              return origInvoke.call(bridge, method, params, wrappedCb);
-            }
-            return origInvoke.call(bridge, method, params, callback);
-          };
-          this._bridgeHooked = true;
+                // The bridge records when the platform answers, so the invoke
+                // moment is what the frame's duration has to be measured from.
+                var calledAt = Date.now();
+                var wrappedCb = function(res) {
+                  self._record('function', apiName, appId, callData, self._safeClone(res), 'success', undefined, calledAt);
+                  if (callback) callback(res);
+                };
+                return origInvoke.call(b, method, params, wrappedCb);
+              }
+              return origInvoke.call(b, method, params, callback);
+            };
+            target.wrappedInvoke = wrappedInvoke;
+            b.invoke = wrappedInvoke;
+            self._bridgeTargets.push(target);
+            self._bridgeTarget = target;
+            self._bridgeHooked = true;
+          })(bridge);
         } catch(e) {}
       }
     }

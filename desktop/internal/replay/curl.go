@@ -24,8 +24,13 @@ func (t Target) BuildCurl() (bash string, cmd string) {
 		method = "GET"
 	}
 	if method != "GET" || t.Body != "" {
-		bashParts = append(bashParts, "-X", method)
-		cmdParts = append(cmdParts, "-X", method)
+		if isBareMethodToken(method) {
+			bashParts = append(bashParts, "-X", method)
+			cmdParts = append(cmdParts, "-X", method)
+		} else {
+			bashParts = append(bashParts, "-X", bashToken(method))
+			cmdParts = append(cmdParts, "-X", cmdToken(method))
+		}
 	}
 	bashParts = append(bashParts, bashToken(t.URL))
 	cmdParts = append(cmdParts, cmdToken(t.URL))
@@ -45,6 +50,22 @@ func (t Target) BuildCurl() (bash string, cmd string) {
 		cmdParts = append(cmdParts, "--data-raw", cmdToken(t.Body))
 	}
 	return strings.Join(bashParts, " "), strings.Join(cmdParts, " ")
+}
+
+// isBareMethodToken reports whether method consists solely of ASCII letters,
+// digits and hyphens so it needs no shell quoting after -X; any other method
+// string is quoted to prevent shell metacharacter injection.
+func isBareMethodToken(method string) bool {
+	if method == "" {
+		return false
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // bashToken wraps s in single quotes; a literal ' becomes '\” which closes

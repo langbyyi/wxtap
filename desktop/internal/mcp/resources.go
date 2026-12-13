@@ -87,7 +87,12 @@ func (s *Server) readResource(req *request) *response {
 		}
 		return textResource(req, params.URI, body)
 	case strings.HasPrefix(params.URI, skillURIScheme):
-		name := filepath.Base(strings.TrimPrefix(params.URI, skillURIScheme))
+		rawName := strings.TrimPrefix(params.URI, skillURIScheme)
+		name := filepath.Base(rawName)
+		if s.deps.SkillsDir == "" || name == "." || name == "" || name != rawName ||
+			strings.EqualFold(name, "README.md") || !strings.EqualFold(filepath.Ext(name), ".md") {
+			return fail(req, &rpcError{Code: -32602, Message: "resource not found: " + params.URI})
+		}
 		data, err := os.ReadFile(filepath.Join(s.deps.SkillsDir, name))
 		if err != nil {
 			return fail(req, &rpcError{Code: -32602, Message: "resource not found: " + params.URI})

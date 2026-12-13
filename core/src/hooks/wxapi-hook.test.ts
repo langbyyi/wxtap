@@ -70,6 +70,7 @@ type RequestOptions = {
   method?: string;
   success?: (result: unknown) => void;
   fail?: (error: unknown) => void;
+  complete?: (result: unknown) => void;
   __fail?: boolean;
   __promise?: boolean;
   __defer?: boolean;
@@ -98,7 +99,11 @@ function createHarness(options: { bridge?: TestBridge } = {}) {
         return new Promise((resolve) => { deferred.push(resolve); });
       }
       if (options.__fail) {
-        options.fail?.({ errMsg: "request:fail timeout" });
+        if (options.fail) {
+          options.fail({ errMsg: "request:fail timeout" });
+        } else {
+          options.complete?.({ errMsg: "request:fail timeout" });
+        }
         return undefined;
       }
       if (options.__promise) {
@@ -773,5 +778,24 @@ describe("hooks/wxapi.js call timing", () => {
     // outcome and duration would never reach storage or the panel.
     expect(page.updates.map((entry) => entry.update.status)).toEqual(["success"]);
     expect(page.updates[0].update.rid).toBe(page.records[0].record.rid);
+  });
+
+  it("does not mutate frozen caller options and settles task APIs via complete when fail is omitted", () => {
+    const { audit, wx, calls } = harness();
+    audit.install();
+
+    const callerOptions = Object.freeze({
+      url: "https://api.test/frozen",
+      method: "POST",
+      __fail: true,
+      success: () => undefined,
+    });
+    expect(() => wx.request(callerOptions)).not.toThrow();
+    expect(calls[0]).not.toBe(callerOptions);
+
+    const page = audit.drain(0, 10, 0, 10);
+    expect(page.records).toHaveLength(1);
+    expect(page.updates).toHaveLength(1);
+    expect(page.updates[0].update).toMatchObject({ status: "fail", error: "request:fail timeout" });
   });
 });

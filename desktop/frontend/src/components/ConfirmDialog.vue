@@ -17,11 +17,28 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits<{ confirm: []; cancel: [] }>();
+const cancelButton = ref<HTMLButtonElement | null>(null);
 const confirmButton = ref<HTMLButtonElement | null>(null);
 let trigger: HTMLElement | null = null;
 
 function handleKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') emit('cancel');
+  if (event.key === 'Escape') {
+    emit('cancel');
+    return;
+  }
+  if (event.key === 'Tab') {
+    const focusables = [cancelButton.value, confirmButton.value].filter((el): el is HTMLButtonElement => Boolean(el));
+    if (focusables.length < 2) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 }
 
 watch(() => props.open, async (open) => {
@@ -29,7 +46,7 @@ watch(() => props.open, async (open) => {
     trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     window.addEventListener('keydown', handleKeydown);
     await nextTick();
-    confirmButton.value?.focus();
+    (props.tone === 'danger' ? cancelButton.value : confirmButton.value)?.focus();
     return;
   }
 
@@ -47,7 +64,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
       <h2 class="modal-title">{{ title }}</h2>
       <p>{{ message }}</p>
       <div class="modal-actions">
-        <button type="button" class="secondary" @click="emit('cancel')">
+        <button ref="cancelButton" type="button" class="secondary" @click="emit('cancel')">
           {{ cancelText }}
         </button>
         <button

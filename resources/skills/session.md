@@ -41,7 +41,7 @@
 
 | 症状 | 首要检查项 |
 | --- | --- |
-| `hook_drain` 恒空 | 是否调用过 `hook_start`；`hook_stats {name:"wxapi"}` 的丢弃计数是否为 0 |
+| `hook_drain` 恒空 | 是否调用过 `hook_start`；`session_status` 中 `capture` 的丢弃计数是否为 0 |
 | `miniapp_list` 为空 | `wechat_status` → `engine_status` → 是否有小程序在前台打开 |
 | 全部工具报引擎错误 | `node_status`（Core 未启动）或 Core 进程已退出 |
 | 全部工具无响应 | 调试器可能处于暂停态（`debugger_state`）；`debugger_control {action:"resume"}` 恢复 |

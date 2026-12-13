@@ -672,6 +672,51 @@ describe("WmpfFridaRuntime address table coverage", () => {
     expect(host.addressTable).toBe(false);
     expect(host.note).toContain("新结构布局");
   });
+
+  it("aborts offset auto-detection immediately when the target process exits mid-scan instead of waiting 300s", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wxtap-core-"));
+    temporaryRoots.push(root);
+    await mkdir(join(root, "frida", "config", "win"), { recursive: true });
+    await mkdir(join(root, "frida", "autodetect"), { recursive: true });
+    await writeFile(join(root, "frida", "hook.js"), "const config = @@CONFIG@@;", "utf8");
+    await writeFile(join(root, "frida", "autodetect", "win.js"), "// autodetect", "utf8");
+
+    let onDetached: ((reason?: unknown) => void) | undefined;
+    let unloaded = false;
+    let detached = false;
+    const session: FridaSession = {
+      detached: {
+        connect: (callback) => {
+          onDetached = callback;
+        },
+      },
+      createScript: async () => ({
+        load: async () => {
+          queueMicrotask(() => onDetached?.("process-terminated"));
+        },
+        unload: async () => {
+          unloaded = true;
+        },
+        message: { connect: () => undefined },
+      }),
+      detach: async () => {
+        detached = true;
+      },
+    };
+    const device: FridaDevice = {
+      enumerateProcesses: async () => [
+        { pid: 31, name: "WeChatAppEx.exe", parameters: { ppid: 10 } },
+        { pid: 10, name: "WeChatAppEx.exe", parameters: { ppid: 1, path: "C:\\WeChat\\25599\\WeChatAppEx.exe" } },
+        { pid: 1, name: "WeChat.exe", parameters: { path: "C:\\WeChat\\WeChat.exe" } },
+      ],
+      attach: async () => session,
+    };
+
+    const runtime = new WmpfFridaRuntime(root, async () => device);
+    await expect(runtime.start(62000)).rejects.toThrow("微信小程序进程已退出");
+    expect(unloaded).toBe(true);
+    expect(detached).toBe(true);
+  });
 });
 
 // A socket teardown failure must still leave the runtime fully released:

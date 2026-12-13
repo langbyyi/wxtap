@@ -49,7 +49,8 @@ type rpcResponse struct {
 // Client multiplexes concurrent calls over one Core connection and exposes
 // pushed events through an exported channel.
 type Client struct {
-	stdin io.WriteCloser
+	stdin  io.WriteCloser
+	stdout io.Closer
 
 	writeMu sync.Mutex
 	pendMu  sync.Mutex
@@ -66,8 +67,13 @@ type Client struct {
 
 // NewClient starts reading responses and events from r and writing requests to w.
 func NewClient(r io.Reader, stdin io.WriteCloser) *Client {
+	var stdout io.Closer
+	if closer, ok := r.(io.Closer); ok {
+		stdout = closer
+	}
 	c := &Client{
 		stdin:   stdin,
+		stdout:  stdout,
 		pending: make(map[int64]pendingCall),
 		events:  make(chan Event, 16),
 		closed:  make(chan struct{}),
@@ -96,6 +102,12 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 	}
 
 	c.pendMu.Lock()
+	select {
+	case <-c.closed:
+		c.pendMu.Unlock()
+		return &CoreError{Code: 1001, Message: "core connection closed", Retryable: true}
+	default:
+	}
 	c.nextID++
 	id := c.nextID
 	call := pendingCall{ch: make(chan rpcResponse, 1)}
@@ -114,6 +126,9 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 
 	if err := c.writeLine(ctx, request); err != nil {
 		c.removePending(id)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return &CoreError{Code: 1002, Message: "core call timed out: " + method, Retryable: true}
+		}
 		return &CoreError{Code: 1001, Message: "core connection closed: " + err.Error(), Retryable: true}
 	}
 
@@ -172,6 +187,9 @@ func (c *Client) teardown(reason string) error {
 		close(c.closed)
 		c.failAll(&CoreError{Code: 1001, Message: "core connection closed: " + reason, Retryable: true})
 		err = c.stdin.Close()
+		if c.stdout != nil {
+			_ = c.stdout.Close()
+		}
 	})
 	return err
 }
@@ -226,11 +244,13 @@ func (c *Client) writeLine(ctx context.Context, line []byte) error {
 const maxLineSize = 64 * 1024 * 1024
 
 func (c *Client) readLoop(r io.Reader) {
+	defer c.eventsOnce.Do(func() { close(c.events) })
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, err := readBoundedLine(reader, maxLineSize)
 		if errors.Is(err, errLineTooLong) {
 			c.failAll(&CoreError{Code: 1001, Message: "core response line too large", Retryable: true})
+			_ = c.teardown("core response line too large")
 			return
 		}
 		if idx := bytes.LastIndexByte(line, '\n'); idx >= 0 {
@@ -326,7 +346,6 @@ func (c *Client) failAll(err *CoreError) {
 	for _, call := range pending {
 		call.ch <- rpcResponse{err: err}
 	}
-	c.eventsOnce.Do(func() { close(c.events) })
 }
 
 func extractPayload(line []byte) json.RawMessage {

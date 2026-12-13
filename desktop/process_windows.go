@@ -3,8 +3,10 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -53,4 +55,22 @@ func configureBackgroundProcess(cmd *exec.Cmd) {
 // without hiding the window the user is supposed to see.
 func configureGUIProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+}
+
+// waitForProcess blocks until pid exits (up to relaunchWaitTimeout). On Windows,
+// os.FindProcess opens a SYNCHRONIZE handle that Wait() can block on for any PID.
+func waitForProcess(pid int) {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	exited := make(chan struct{})
+	go func() {
+		_, _ = process.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(relaunchWaitTimeout):
+	}
 }

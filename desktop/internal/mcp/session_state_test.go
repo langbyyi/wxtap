@@ -294,3 +294,20 @@ func contains(list []string, want string) bool {
 	}
 	return false
 }
+
+func TestHookDrainStampsCaptureHealthWhenBroken(t *testing.T) {
+	bridge := &stateBridge{locked: 1}
+	core := &stateCore{gen: 3}
+	server := sessionStateServer(bridge, core)
+	if failed, text := callToolOn(t, server, 1, "session_start", `{}`); failed {
+		t.Fatalf("session_start failed: %s", text)
+	}
+	bridge.running = false
+	failed, text := callToolOn(t, server, 2, "hook_drain", `{"name":"wxapi"}`)
+	if failed {
+		t.Fatalf("hook_drain failed: %s", text)
+	}
+	if !strings.Contains(text, `"capture_health"`) {
+		t.Fatalf("broken capture must surface capture_health on hook_drain: %s", text)
+	}
+}

@@ -238,7 +238,7 @@ function scanJson(content: string, emit: (text: string, cls: string) => void) {
       i += text.length;
       continue;
     }
-    if (/-?\d/.test(ch)) {
+    if (/\d/.test(ch) || (ch === '-' && /\d/.test(content[i + 1] ?? ''))) {
       NUMBER_SOURCE.lastIndex = ch === '-' ? i + 1 : i;
       const match = NUMBER_SOURCE.exec(content);
       const text = ch === '-' ? `-${match ? match[0] : ''}` : match ? match[0] : ch;
@@ -387,14 +387,28 @@ function scanCss(content: string, emit: (text: string, cls: string) => void) {
   }
 }
 
-// 在某一行的着色 HTML 上把命中文本包进 <mark>。只能在「文本段」里替换：
-// 直接对整段 HTML replaceAll 会把 class="tok-*" 这种属性文本也换掉。命中值
-// 跨 token 边界（比如带引号的字符串只匹配到半截）时标记不上，就退回整行高亮。
+const UNESCAPES: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+
+function unescapeHtml(text: string): string {
+  return text.replace(/&(amp|lt|gt|quot|#39);/g, (entity) => UNESCAPES[entity] ?? entity);
+}
+
+// 在某一行的着色 HTML 上把命中文本包进 <mark>。只能在「文本段」里先还原实体再匹配重转义：
+// 直接对转义后的 HTML replaceAll 既可能把 class="tok-*" 换掉，也会在搜索 "quot" / "amp" / ";"
+// 时劈开 &quot; 等 HTML 实体。命中值跨 token 边界时标记不上，退回整行高亮。
 export function markHitText(html: string, hitText: string): string {
-  const needle = escapeHtml(hitText);
-  if (!needle || !html.includes(needle)) return html;
+  if (!hitText) return html;
+  const escapedHit = escapeHtml(hitText);
   return html
     .split(/(<[^>]*>)/g)
-    .map((part) => (part.startsWith('<') || !part.includes(needle) ? part : part.replaceAll(needle, `<mark class="code-hit-text">${needle}</mark>`)))
+    .map((part) => {
+      if (part.startsWith('<') || part === '') return part;
+      const raw = unescapeHtml(part);
+      if (!raw.includes(hitText)) return part;
+      return raw
+        .split(hitText)
+        .map(escapeHtml)
+        .join(`<mark class="code-hit-text">${escapedHit}</mark>`);
+    })
     .join('');
 }

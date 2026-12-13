@@ -14,9 +14,9 @@
 ## 2. UI 驱动
 
 - `miniapp_click` — 三种寻址：`node_path`（a11y 树的路径；组件桥可达时派发 exparser tap，回包的 `via` 注明走的是 exparser 还是 DOM click）、`selector`（当前页 webview 内执行，未命中报错）、`x,y`（底层鼠标事件，落点越界当场拒绝）。坐标点击可能落到 web-view 下面的页面上——有 web-view 时优先用 `node_path` 或 `selector`。
-- `miniapp_type {text, selector?, clear?}` — selector 命中组件输入（wx-input 一类）时走组件的 `input` 事件（键盘事件改不了组件值），回包带 `value_len`，空值按 `ok:false` 处理；非组件元素退回逐字符按键。
+- `miniapp_type {text, selector?, clear?}` — selector 命中组件输入（wx-input 一类）时走组件的 `input` 事件（键盘事件改不了组件值），回包带 `value_len`（`text` 非空而组件值仍为空时按 `ok:false` 处理，传 `text:""` 可清空组件值）；非组件元素退回逐字符按键。
 - `miniapp_navigate {route?, method, delta?}` — 一律经页面侧导航钩子：由它解析 `wxFrame` 并区分 tabBar 页。**回包以调用之后的真实页面栈为准**：回调说 ok 而栈没变的「假 ok」会如实回 `ok:false` 并带 `route_observed`；`navigateBack` 用 `delta`（缺省 1）且 route 可省。插件页在前台时宿主侧回退可能被拒，此时自动改在该页 webview 里调。
-- `miniapp_scroll {x, y, selector?}` — 在当前页派发滚轮事件（页面由合成器滚动，改 `scrollTop` 之类不会生效）。返回的是落点与位移，**不含滚动位置**：页内的 `scrollY` / `scrollTop` 恒为 0，回读会误导。是否真的滚了用 `miniapp_screenshot` 前后对比确认。
+- `miniapp_scroll {x, y, selector?}` — 兼容目录（`-tools=all`）工具（缺省 `lean` 目录优先通过 `miniapp_click` 触发目标或 `miniapp_evaluate` 驱动业务翻页）。在当前页派发滚轮事件（页面由合成器滚动，改 `scrollTop` 之类不会生效）。返回的是落点与位移，**不含滚动位置**：页内的 `scrollY` / `scrollTop` 恒为 0，回读会误导。是否真的滚了用 `miniapp_screenshot` 前后对比确认。
 
 页面侧的读写都要先定位到正确的执行上下文：存储类工具落在逻辑层（`wx` 所在），`miniapp_click` / `miniapp_scroll` 的 `selector` 形态落在当前页 webview（DOM 所在）。定位不到时报错，不退回默认上下文——静默退回只会得到「元素找不到」或 `wx is not defined` 这类看不出原因的结果。
 - `navigator_visit {action:"start"}` — 逐页 reLaunch 遍历小程序上报的全部路由，每页约 2s。启动后轮询 `navigator_visit {action:"state"}` 直至结束（进度仅经事件发布，agent 侧该轮询是唯一完成判据）；提前结束用 `navigator_visit {action:"stop"}`。
@@ -27,7 +27,7 @@
 - `miniapp_call {expression, await_promise?}` — 在 appservice 里调用小程序自己的代码（页面方法、`store.dispatch`、业务辅助函数）：这才是带登录态与请求拦截器的通路，裸调 `wx.request` 不带令牌。回包只有结果的形状（类型 / 长度 / 键名，深度 4、每对象前 64 键；敏感键整体折叠）——令牌不出小程序。
 - `miniapp_list_contexts` — 列出可用执行上下文：每项带 `id`、`kind`（`appservice` / `webview`）与 webview 的路由（`body[is]`）。宿主上报上下文生命周期时走事件注册表（`source:"events"`），否则回退有界探测（`source:"probe"`）。业务逻辑主要位于 appservice 上下文。
 - `miniapp_get_source {url_pattern, max_length?}` — 按 url_pattern 获取脚本正文（缺省截断于 5 万字符），也可直接传 `scriptId`。读取运行中页面的代码时，先以 `debugger_list_scripts` 取得 url，再取全文。**匹配不到即报错**（并点出 pattern），不会回「成功但正文为空」；若错误说清单还是空的，那是 Debugger 域刚启用、`scriptParsed` 尚未到达，稍后重试即可。
-- `wxapi_replay {api_name, options}` — 以小程序自身凭据重放任意 wx 调用（例如 `{api_name:"request", options:{url,method,data,header}}`）。`ok` 在本接口边界已归一化：被调调用失败时 `ok` 为 `false`，可据 `ok` 直接判定重放是否成功；`status`（`success` / `fail` / `complete`）与 `error` / `reason` 一并保留，用于区分失败原因。重放走钩子捕获前的原函数，不会出现在流量记录中。
+- `wxapi_replay {api_name, options}` — 在小程序运行环境内重放任意 wx 调用（例如 `{api_name:"request", options:{url,method,data,header}}`；注意裸调 `wx.request` 不会经过业务封装，应用层鉴权头需从捕获流量中复制传入，要走业务拦截器请用 `miniapp_call`）。`ok` 在本接口边界已归一化：被调调用失败时 `ok` 为 `false`，可据 `ok` 直接判定重放是否成功；`status`（`success` / `fail` / `complete`）与 `error` / `reason` 一并保留，用于区分失败原因。重放走钩子捕获前的原函数，不会出现在流量记录中。
 
 ## 4. 断点调试（暂停整个运行时）
 

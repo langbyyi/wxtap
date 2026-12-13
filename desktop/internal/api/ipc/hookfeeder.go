@@ -140,6 +140,8 @@ type HookFeeder struct {
 	apply    func(ctx context.Context, updates []DrainedUpdate) error
 	onUpdate func(updates []map[string]any)
 
+	lifeMu    sync.Mutex
+	replayMu  sync.Mutex
 	mu        sync.Mutex
 	running   bool
 	ack       int64
@@ -257,6 +259,16 @@ func (f *HookFeeder) AcceptAnyInstallReport() {
 
 // Start installs the hook and launches the drain loop. Starting twice is a no-op.
 func (f *HookFeeder) Start() error {
+	return f.StartWithBeforeLoop(nil)
+}
+
+// StartWithBeforeLoop installs the hook, runs an optional setup callback
+// (such as clearing stale page buffers) before the background drain ticker can
+// fire its first tick, and then launches the drain loop.
+func (f *HookFeeder) StartWithBeforeLoop(beforeLoop func(context.Context)) error {
+	f.lifeMu.Lock()
+	defer f.lifeMu.Unlock()
+
 	f.mu.Lock()
 	if f.running {
 		f.mu.Unlock()
@@ -285,6 +297,9 @@ func (f *HookFeeder) Start() error {
 		cancel()
 		return err
 	}
+	if beforeLoop != nil {
+		beforeLoop(ctx)
+	}
 	go func() {
 		defer f.wg.Done()
 		f.loop(ctx)
@@ -294,6 +309,9 @@ func (f *HookFeeder) Start() error {
 
 // Stop halts the drain loop (records on the Core side are kept).
 func (f *HookFeeder) Stop() {
+	f.lifeMu.Lock()
+	defer f.lifeMu.Unlock()
+
 	f.mu.Lock()
 	if !f.running {
 		f.mu.Unlock()
@@ -434,6 +452,9 @@ func (f *HookFeeder) ResetAck() {
 
 // Replay invokes the hook's replay entry with an API name and options.
 func (f *HookFeeder) Replay(ctx context.Context, apiName string, options map[string]any) (any, error) {
+	f.replayMu.Lock()
+	defer f.replayMu.Unlock()
+
 	optionsJSON, err := jsonMarshal(options)
 	if err != nil {
 		return nil, err
@@ -441,7 +462,7 @@ func (f *HookFeeder) Replay(ctx context.Context, apiName string, options map[str
 	if _, err := f.core.Evaluate(ctx, "window._wxApiReplayDone=null", replayTimeoutMs); err != nil {
 		return nil, err
 	}
-	expression := "window.wxApiAudit.replay('" + escapeJS(apiName) + "', " + optionsJSON + ")"
+	expression := "(window.wxApiAudit&&typeof window.wxApiAudit.replay==='function')?window.wxApiAudit.replay('" + escapeJS(apiName) + "', " + optionsJSON + "):(window._wxApiReplayDone=JSON.stringify({ok:false,status:'fail',reason:'请先开启 API 捕获以注入重放环境'}))"
 	if _, err := f.core.Evaluate(ctx, expression, replayTimeoutMs); err != nil {
 		return nil, err
 	}
@@ -505,16 +526,20 @@ func (f *HookFeeder) drainOnce(ctx context.Context) {
 
 	recordRounds := 0
 	updateRounds := 0
+	f.mu.Lock()
+	curUpdateAck := f.updateAck
+	f.mu.Unlock()
+	var rawUpdates []DrainedUpdate
+
 	for {
 		f.mu.Lock()
 		ack := f.ack
-		updateAck := f.updateAck
 		gen := f.gen
 		f.mu.Unlock()
 
 		// One round trip carries both streams: the records captured since ack
-		// and the settled frames since updateAck.
-		page, err := f.core.HookDrain(ctx, f.hookName, ack, feedDrainLimit, updateAck, feedUpdateLimit)
+		// and the settled frames since curUpdateAck.
+		page, err := f.core.HookDrain(ctx, f.hookName, ack, feedDrainLimit, curUpdateAck, feedUpdateLimit)
 		if err != nil {
 			return // engine offline: retry on the next tick
 		}
@@ -531,16 +556,6 @@ func (f *HookFeeder) drainOnce(ctx context.Context) {
 
 		if len(page.Records) > 0 && f.ingest != nil {
 			if err := f.ingest(ctx, page.Records); err != nil {
-				return // storage issue: retry the whole page next tick
-			}
-		}
-		// 更新流的重投抑制（R11）：命中去重 FIFO 的帧既不再写库，也不再补缓冲、不再
-		// 发事件。这里只做命中检查，登记发生在下面的写回区：apply 失败要把这一批留给
-		// 下一 tick 重试，先登记会让重试的帧被自己的 FIFO 吞掉，库里的行永远停在
-		// 「等待中」。
-		fresh := f.freshUpdates(page.Updates)
-		if len(fresh) > 0 && f.apply != nil {
-			if err := f.apply(ctx, fresh); err != nil {
 				return // storage issue: retry the whole page next tick
 			}
 		}
@@ -565,11 +580,9 @@ func (f *HookFeeder) drainOnce(ctx context.Context) {
 		if page.NextSeq > f.ack {
 			f.ack = page.NextSeq
 		}
-		// The patches land after the records were buffered, so a record that
-		// arrived in this very page is settled before the panel can read it.
-		patched := f.patchPending(fresh)
-		if page.NextUpdateSeq > f.updateAck {
-			f.updateAck = page.NextUpdateSeq
+		prevUpdateAck := curUpdateAck
+		if page.NextUpdateSeq > curUpdateAck {
+			curUpdateAck = page.NextUpdateSeq
 		}
 		// R12：页面侧两条缓冲的累计丢弃数跟着这一页写回，语义是「最近一次读数」——
 		// 页面钩子的 clearHookedCalls() 自己把它归零，下一次 drain 带回的就是 0，
@@ -577,41 +590,51 @@ func (f *HookFeeder) drainOnce(ctx context.Context) {
 		// 已经 return，旧读数不会被写回来。
 		f.pageDroppedRecords = page.DroppedRecords
 		f.pageDroppedUpdates = page.DroppedUpdates
-		// A broken Core that reports HasMore without advancing NextSeq must not
-		// spin this loop forever. Process this page once, then let the next
-		// tick retry from the same sequence.
-		//
-		// The record stream's continuation (R9) mirrors the update stream's
-		// below: keep asking while a round came back full and a round budget
-		// remains, so one tick hands the frontend at most
-		// maxRecordRounds × feedDrainLimit records in a single event. Every
-		// round advances the ack, so this cannot spin.
+
 		fullRecords := len(page.Records) >= feedDrainLimit
 		if fullRecords {
 			recordRounds++
 		}
 		recordMore := fullRecords && page.HasMore && page.NextSeq > ack && recordRounds < maxRecordRounds
-		// The update stream's continuation (R2): one round carries at most
-		// feedUpdateLimit frames, while the page-side update buffer drops its
-		// oldest once it is full - a settled burst larger than one round would
-		// leave updateAck permanently behind (rows stay pending forever). Keep
-		// asking while a round came back full; every round advances updateAck,
-		// so this cannot spin, and the round budget keeps one burst from holding
-		// the tick (the rest is taken by the next tick).
+
 		fullUpdates := len(page.Updates) >= feedUpdateLimit
 		if fullUpdates {
 			updateRounds++
 		}
-		updateMore := fullUpdates && page.NextUpdateSeq > updateAck && updateRounds < maxUpdateRounds
+		updateMore := fullUpdates && page.NextUpdateSeq > prevUpdateAck && updateRounds < maxUpdateRounds
 		f.mu.Unlock()
 
 		captures = append(captures, batch...)
-		updates = append(updates, patched...)
+		if len(page.Updates) > 0 {
+			rawUpdates = append(rawUpdates, page.Updates...)
+		}
 
 		if !recordMore && !updateMore {
+			break
+		}
+	}
+
+	// Settled-update frames are applied after all record rounds of this tick have
+	// been ingested and buffered: when >200 calls burst in one tick, round 1's
+	// update page can carry settlements for records that arrive in round 2+.
+	// Committing f.updateAck only after apply succeeds ensures storage failures
+	// retry the whole tick's update window on the next tick.
+	fresh := f.freshUpdates(rawUpdates)
+	if len(fresh) > 0 && f.apply != nil {
+		if err := f.apply(ctx, fresh); err != nil {
 			return
 		}
 	}
+	f.mu.Lock()
+	if tickGen != f.gen {
+		f.mu.Unlock()
+		return
+	}
+	updates = f.patchPending(fresh)
+	if curUpdateAck > f.updateAck {
+		f.updateAck = curUpdateAck
+	}
+	f.mu.Unlock()
 }
 
 // freshUpdates returns the update frames the dedup FIFO has not delivered yet
@@ -806,6 +829,9 @@ func deliveredKeyOf(drained DrainedRecord) (deliveredKey, bool) {
 		return deliveredKey{}, false
 	}
 	appID, _ := drained.Record["appId"].(string)
+	if appID == "" {
+		appID, _ = drained.Record["appid"].(string)
+	}
 	return deliveredKey{flow: recordFlow, appID: appID, ts: ts, seq: drained.Seq}, true
 }
 

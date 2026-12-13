@@ -216,16 +216,20 @@ export class CoreApp {
 
   private async installHook(params: Record<string, unknown>): Promise<unknown> {
     const name = this.readHookName(params);
+    const bridgeBefore = this.bridgeOptional();
+    const generationBefore = bridgeBefore?.generation();
     // Inject the hook script first (an idempotent IIFE guarded by window
     // flags), then invoke the name-specific install surface.
     const source = await this.loadHookSource(name);
     await this.evaluateRaw(source);
     const report = await this.evaluateHookExpression(`JSON.stringify(${installExpression(name)})`);
     // console 钩子覆盖了哪些类别要告诉 CDP 事件源：页内已覆盖的类别再上报，
-    // 同一次调用/异常就会两份入环。
-    if (name === "console" && typeof report === "object" && report !== null) {
+    // 同一次调用/异常就会两份入环。仅当目标 realm 在安装期间未切换/重建时才写入。
+    const bridgeAfter = this.bridgeOptional();
+    if (name === "console" && typeof report === "object" && report !== null
+      && bridgeAfter !== undefined && bridgeAfter === bridgeBefore && bridgeAfter.generation() === generationBefore) {
       const coverage = report as { ok?: unknown; hookedConsoles?: unknown; unwrappableConsoles?: unknown; errorsHooked?: unknown };
-      this.bridgeOptional()?.setConsolePageCoverage(coverage);
+      bridgeAfter.setConsolePageCoverage(coverage);
     }
     return report;
   }
@@ -254,8 +258,10 @@ export class CoreApp {
 
   private async scanCloud(): Promise<unknown> {
     // Live cloud.scan uses the injected __wxAppCode__ scanner
-    // (window.cloudAudit.scanCloudFunctions).
-    await this.installHook({ name: "cloud" });
+    // (window.cloudAudit.scanCloudFunctions) without installing runtime
+    // wx.cloud hooks: static scanning must not start background capture.
+    const source = await this.loadHookSource("cloud");
+    await this.evaluateRaw(source);
     return this.evaluateHookExpression("JSON.stringify(window.cloudAudit.scanCloudFunctions())");
   }
 
@@ -273,8 +279,15 @@ export class CoreApp {
     if (CONTROL_HOOKS.has(name)) {
       throw new RpcFailure(1000, `hook ${name} does not support uninstall`, false);
     }
+    const bridgeBefore = this.bridgeOptional();
+    const generationBefore = bridgeBefore?.generation();
     const surface = recordHook(name);
-    return this.evaluateHookExpression(`JSON.stringify({ok:(${surface.object}.${surface.uninstall}(),true)})`);
+    const result = await this.evaluateHookExpression(`JSON.stringify({ok:(${surface.object}.${surface.uninstall}(),true)})`);
+    const bridgeAfter = this.bridgeOptional();
+    if (name === "console" && bridgeAfter !== undefined && bridgeAfter === bridgeBefore && bridgeAfter.generation() === generationBefore) {
+      bridgeAfter.setConsolePageCoverage({ ok: false, errorsHooked: false });
+    }
+    return result;
   }
 
   private loadHookSource(name: string): Promise<string> {

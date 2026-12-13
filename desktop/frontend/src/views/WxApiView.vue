@@ -358,6 +358,7 @@ function selectByOffset(offset: number) {
       ? rowForRid(rid)
       // 没有 rid 的记录只有下标可依据（这类记录不会被更新帧原地替换）。
       : document.querySelector<HTMLElement>(`[data-testid="wxapi-record-${index}"]`);
+    row?.focus?.({ preventScroll: true });
     row?.scrollIntoView?.({ block: 'nearest' });
   });
 }

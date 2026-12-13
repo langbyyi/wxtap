@@ -17,6 +17,7 @@ const emit = defineEmits<{
 
 const query = ref('');
 const selected = ref('');
+const listEl = ref<HTMLElement | null>(null);
 
 const filteredPages = computed(() => {
   const needle = query.value.trim().toLowerCase();
@@ -27,8 +28,9 @@ const filteredPages = computed(() => {
 // 轮询刷新不会打断用户已经在看的那一行。
 watch(() => props.pages, () => {
   if (selected.value && props.pages.includes(selected.value)) return;
-  selected.value = props.currentRoute || props.pages[0] || '';
-});
+  const cleanCurrent = props.currentRoute.replace(/^\/+/, '');
+  selected.value = (cleanCurrent && props.pages.includes(cleanCurrent) ? cleanCurrent : '') || props.pages[0] || '';
+}, { immediate: true });
 
 function selectByOffset(offset: number) {
   const list = filteredPages.value;
@@ -39,7 +41,9 @@ function selectByOffset(offset: number) {
     : Math.min(Math.max(current + offset, 0), list.length - 1);
   selected.value = list[index] ?? '';
   void nextTick(() => {
-    document.querySelector<HTMLElement>(`[data-route-index="${index}"]`)?.scrollIntoView?.({ block: 'nearest' });
+    const el = listEl.value?.querySelector<HTMLElement>(`[data-route-index="${index}"]`);
+    el?.focus();
+    el?.scrollIntoView?.({ block: 'nearest' });
   });
 }
 
@@ -63,7 +67,7 @@ function navigateSelected(method: 'navigateTo' | 'reLaunch') {
         <button type="button" class="secondary small" :disabled="loading || !connected" @click="emit('refresh')">{{ loading ? '加载中…' : '获取路由' }}</button>
       </div>
     </header>
-    <div class="route-list" aria-label="路由列表">
+    <div ref="listEl" class="route-list" aria-label="路由列表">
       <button
         v-for="(route, index) in filteredPages"
         :key="route"
@@ -72,10 +76,10 @@ function navigateSelected(method: 'navigateTo' | 'reLaunch') {
         :class="{ selected: selected === route }"
         :title="route === currentRoute ? '小程序当前页面；单击选择，双击或按 Enter 跳转' : '单击选择，双击或按 Enter 跳转'"
         @click="selected = route"
-        @keydown.enter.prevent="emit('navigate', route, 'navigateTo')"
+        @keydown.enter.prevent="connected && emit('navigate', route, 'navigateTo')"
         @keydown.down.prevent="selectByOffset(1)"
         @keydown.up.prevent="selectByOffset(-1)"
-        @dblclick="emit('navigate', route, 'navigateTo')"
+        @dblclick="connected && emit('navigate', route, 'navigateTo')"
       >
         <span v-if="route === currentRoute" class="current-badge" title="小程序当前显示的页面">当前</span>
         <span v-if="tabBarPages.includes(route)" class="tab-badge">Tab</span>

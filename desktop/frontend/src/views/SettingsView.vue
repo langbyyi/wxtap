@@ -54,7 +54,16 @@ const loading = ref(true);
 // 已下载待重启的版本。它比「可更新」更强：包已经在本地校验通过，只差重启。
 const stagedVersion = ref('');
 const downloadTaskId = ref('');
-const downloadTask = computed(() => (downloadTaskId.value ? store.tasks[downloadTaskId.value] : undefined));
+const downloadTask = computed(() => {
+  if (downloadTaskId.value && store.tasks[downloadTaskId.value]) {
+    return store.tasks[downloadTaskId.value];
+  }
+  // 切换路由再回设置页时，局部 downloadTaskId 已清空：回退到 store.tasks 里最近的
+  // update.download 任务，避免正在下载的进度条与防重入锁消失。
+  const matching = Object.values(store.tasks).filter((task) => task.kind === 'update.download');
+  if (!matching.length) return undefined;
+  return matching.find((task) => !['done', 'failed', 'cancelled'].includes(task.phase || '')) ?? matching[matching.length - 1];
+});
 const downloading = computed(() => !!downloadTask.value && !['done', 'failed', 'cancelled'].includes(downloadTask.value.phase || ''));
 const updateSize = computed(() => {
   const bytes = version.value.total_size ?? 0;
@@ -115,14 +124,17 @@ async function copyPath(name: keyof Paths) {
 }
 
 async function saveElectron() {
-  if (!electronDirty.value || working.value === 'electron') return;
+  if (!electronDirty.value || !!working.value) return;
   working.value = 'electron';
   try {
-    config.value = { ...config.value, electron_path: electronPath.value };
-    await backend.call('config.save', config.value);
-    savedElectronPath.value = electronPath.value;
-    message.value = 'Electron 路径已保存';
-    notify('Electron 路径已保存', 'success');
+    const path = electronPath.value.trim();
+    await backend.call('config.save', { electron_path: path });
+    config.value = { ...config.value, electron_path: path };
+    electronPath.value = path;
+    savedElectronPath.value = path;
+    electronRuntime.value = await backend.call<ElectronRuntime>('electron.status');
+    message.value = path ? 'Electron 路径已保存' : '已改为自动检测 Electron';
+    notify(message.value, 'success');
   } catch (reason) {
     message.value = messageOf(reason);
     notify(`保存失败：${messageOf(reason)}`, 'error');
@@ -132,6 +144,7 @@ async function saveElectron() {
 }
 
 async function detectNode() {
+  if (working.value) return;
   working.value = 'node-detect';
   try {
     const result = await backend.call<NodeCandidates>('node.detect');
@@ -157,6 +170,7 @@ async function detectNode() {
 // 与 detectNode 同形：后端把 PATH 上的那个排在候选最前，检测结果不会与上面那行
 // 「当前使用…」互相打脸。
 async function detectElectron() {
+  if (working.value) return;
   working.value = 'electron-detect';
   try {
     const result = await backend.call<{ candidates?: ElectronRuntime[] }>('electron.detect');
@@ -178,7 +192,7 @@ async function detectElectron() {
 }
 
 async function saveNode() {
-  if (!nodeDirty.value || working.value === 'node') return;
+  if (!nodeDirty.value || !!working.value) return;
   working.value = 'node';
   message.value = '';
   try {
@@ -194,10 +208,10 @@ async function saveNode() {
         return;
       }
     }
-    const next = { ...config.value, node_path: path };
-    await backend.call('config.save', next);
-    config.value = next;
-    savedNodePath.value = nodePath.value;
+    await backend.call('config.save', { node_path: path });
+    config.value = { ...config.value, node_path: path };
+    nodePath.value = path;
+    savedNodePath.value = path;
     nodeRuntime.value = await backend.call<NodeRuntime>('node.status');
     message.value = path ? 'Node 路径已保存' : '已改为按 PATH 查找 Node';
     notify(message.value, 'success');
@@ -210,6 +224,7 @@ async function saveNode() {
 }
 
 async function downloadRelease() {
+  if (working.value) return;
   working.value = 'release';
   try {
     const result = await backend.call<{ staged?: boolean; version?: string; reason?: string; async?: boolean; task_id?: string }>('update.downloadRelease');
@@ -236,6 +251,7 @@ async function downloadRelease() {
 }
 
 async function checkVersion() {
+  if (working.value) return;
   working.value = 'version';
   try {
     version.value = await backend.call<Version>('update.checkVersion');
@@ -254,6 +270,7 @@ async function checkVersion() {
 }
 
 async function restart() {
+  if (working.value) return;
   working.value = 'restart';
   try {
     await backend.call('update.restart');
@@ -287,6 +304,7 @@ watch(downloadTask, async (task) => {
 });
 
 async function sync(method: 'update.syncWMPF' | 'update.syncSkills') {
+  if (working.value) return;
   working.value = method;
   try {
     const result = await backend.call<{ updated?: number; error?: string }>(method);
@@ -326,13 +344,13 @@ onMounted(load);
           <p v-if="version.notes" class="status-line">{{ version.notes }}</p>
           <p v-if="version.error" class="status-line">检查更新失败：{{ version.error }}</p>
           <div class="actions">
-            <button data-testid="check-version" type="button" :disabled="working === 'version'" @click="checkVersion">
+            <button data-testid="check-version" type="button" :disabled="!!working" @click="checkVersion">
               {{ working === 'version' ? '检查中…' : '检查更新' }}
             </button>
             <button data-testid="download-release" class="secondary" type="button" :disabled="downloading || !!working" @click="downloadRelease">
               {{ downloading ? '正在下载…' : '下载更新' }}
             </button>
-            <button v-if="stagedVersion" data-testid="restart-update" type="button" :disabled="working === 'restart'" @click="restart">
+            <button v-if="stagedVersion" data-testid="restart-update" type="button" :disabled="!!working" @click="restart">
               {{ working === 'restart' ? '正在重启…' : '立即重启' }}
             </button>
           </div>
@@ -400,7 +418,7 @@ onMounted(load);
           </ul>
           <div class="actions">
             <button data-testid="detect-node" class="secondary" type="button" :disabled="!!working" @click="detectNode">{{ working === 'node-detect' ? '检测中…' : '自动检测' }}</button>
-            <button data-testid="save-node" type="button" :disabled="working === 'node' || !nodeDirty" @click="saveNode">{{ working === 'node' ? '保存中…' : '保存' }}</button>
+            <button data-testid="save-node" type="button" :disabled="!!working || !nodeDirty" @click="saveNode">{{ working === 'node' ? '保存中…' : '保存' }}</button>
           </div>
         </div>
       </div>
@@ -433,7 +451,7 @@ onMounted(load);
           </ul>
           <div class="actions">
             <button data-testid="detect-electron" class="secondary" type="button" :disabled="!!working" @click="detectElectron">{{ working === 'electron-detect' ? '检测中…' : '自动检测' }}</button>
-            <button data-testid="save-electron" type="button" :disabled="working === 'electron' || !electronDirty" @click="saveElectron">{{ working === 'electron' ? '保存中…' : '保存' }}</button>
+            <button data-testid="save-electron" type="button" :disabled="!!working || !electronDirty" @click="saveElectron">{{ working === 'electron' ? '保存中…' : '保存' }}</button>
           </div>
         </div>
       </div>

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // compiledTemplateMarker is how WeChat's newer page-template runtime registers a
@@ -62,12 +63,23 @@ func ProbeWebviewWXML(packagePaths []string, appID string) bool {
 	if err := os.MkdirAll(staged, 0o750); err != nil {
 		return true
 	}
+	packages := make([]unpackedPackage, 0, len(packagePaths))
 	for i, path := range packagePaths {
 		packageRoot := filepath.Join(workDir, fmt.Sprintf("package-%04d", i))
 		if _, err := extractWxapkgRaw(path, packageRoot, appID); err != nil {
 			return true
 		}
-		if err := mergeTree(packageRoot, staged); err != nil {
+		packages = append(packages, unpackedPackage{
+			sourcePath: path,
+			root:       packageRoot,
+			priority:   packagePriority(packageRoot),
+		})
+	}
+	sort.SliceStable(packages, func(i, j int) bool {
+		return packages[i].priority > packages[j].priority
+	})
+	for _, pkg := range packages {
+		if err := mergeTree(pkg.root, staged); err != nil {
 			return true
 		}
 	}

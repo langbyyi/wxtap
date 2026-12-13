@@ -186,6 +186,9 @@ func (r *Repository) checkpoint(ctx context.Context) error {
 	if err := r.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
 		return fmt.Errorf("wal checkpoint: %w", err)
 	}
+	if busy != 0 {
+		return fmt.Errorf("wal checkpoint blocked by active reader (busy=%d, %d/%d pages)", busy, checkpointed, logPages)
+	}
 	return nil
 }
 

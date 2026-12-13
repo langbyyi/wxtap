@@ -15,6 +15,18 @@ describe("findWindowsWmpfTarget", () => {
     ])).toEqual({ pid: 39484, version: 25560 });
   });
 
+  it("extracts the WMPF build number instead of a numeric Windows username and matches worker names case-insensitively", () => {
+    expect(findWindowsWmpfTarget([
+      { pid: 27264, name: "wechatappex.exe", parameters: { ppid: 39484 } },
+      {
+        pid: 39484,
+        name: "wechatappex.exe",
+        parameters: { ppid: 3320, path: "C:\\Users\\123456\\AppData\\Roaming\\Tencent\\xwechat\\xplugin\\plugins\\RadiumWMPF\\25560\\extracted\\runtime\\WeChatAppEx.exe" },
+      },
+      { pid: 3320, name: "Weixin.exe", parameters: { path: "D:\\Tencent\\Weixin\\Weixin.exe" } },
+    ])).toEqual({ pid: 39484, version: 25560 });
+  });
+
   it("rejects an xwechat host whose Weixin.exe ancestor is outside Tencent's Weixin install path", () => {
     expect(() => findWindowsWmpfTarget([
       { pid: 31, name: "WeChatAppEx.exe", parameters: { ppid: 10 } },
@@ -68,6 +80,21 @@ describe("findWindowsWmpfTarget", () => {
       { pid: 20, name: "WeChatAppEx.exe", parameters: { ppid: 2, path: "C:\\Tencent\\WeChat\\14161\\WeChatAppEx.exe" } },
       { pid: 2, name: "WeChat.exe", parameters: { path: "C:\\Tencent\\WeChat\\WeChat.exe" } },
     ])).toEqual({ pid: 20, version: 14161 });
+  });
+
+  it("selects the standard WeChat 3.9 XPlugin WMPFRuntime host under Program Files WeChat.exe", () => {
+    expect(findWindowsWmpfTarget([
+      { pid: 41, name: "WeChatAppEx.exe", parameters: { ppid: 20 } },
+      {
+        pid: 20,
+        name: "WeChatAppEx.exe",
+        parameters: {
+          ppid: 2,
+          path: "C:\\Users\\Lang\\AppData\\Roaming\\Tencent\\WeChat\\XPlugin\\Plugins\\WMPFRuntime\\18955\\extracted\\runtime\\WeChatAppEx.exe",
+        },
+      },
+      { pid: 2, name: "WeChat.exe", parameters: { path: "C:\\Program Files\\Tencent\\WeChat\\WeChat.exe" } },
+    ])).toEqual({ pid: 20, version: 18955 });
   });
 
   it("rejects a host whose WeChat.exe ancestor belongs to another install root", () => {

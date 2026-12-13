@@ -1044,3 +1044,93 @@ func TestDecompilePackagesReplacesPreviousOutput(t *testing.T) {
 		t.Fatalf("second decompile output missing: %v", err)
 	}
 }
+
+func TestDecompilePackagesPreservesMainAndSubpackageAppServiceModules(t *testing.T) {
+	const appID = "wx1234567890abcdef"
+	outDir := filepath.Join(t.TempDir(), appID)
+
+	mainPkg := filepath.Join(t.TempDir(), "main.wxapkg")
+	subPkg := filepath.Join(t.TempDir(), "sub.wxapkg")
+	if err := os.WriteFile(mainPkg, buildWxapkg(map[string][]byte{
+		"app-config.json": []byte(`{"appname":"MultiPkg","pages":["pages/home/index"],"subPackages":[{"root":"sub","pages":["detail/index"]}]}`),
+		"app-service.js":  []byte(`define("pages/home/index.js", function(require,module,exports){Page({id:"main"});});`),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subPkg, buildWxapkg(map[string][]byte{
+		"app-service.js": []byte(`define("sub/detail/index.js", function(require,module,exports){Page({id:"sub"});});`),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := DecompilePackages([]string{mainPkg, subPkg}, outDir, appID); err != nil {
+		t.Fatalf("DecompilePackages: %v", err)
+	}
+	mainJS, err := os.ReadFile(filepath.Join(outDir, "pages", "home", "index.js"))
+	if err != nil || !strings.Contains(string(mainJS), `id:"main"`) {
+		t.Fatalf("main package module lost after subpackage merge: err=%v content=%q", err, mainJS)
+	}
+	subJS, err := os.ReadFile(filepath.Join(outDir, "sub", "detail", "index.js"))
+	if err != nil || !strings.Contains(string(subJS), `id:"sub"`) {
+		t.Fatalf("subpackage module missing: err=%v content=%q", err, subJS)
+	}
+}
+
+func TestDecompilePackagesSubpackageBeforeMainWithSharedHelpersAndRootedImport(t *testing.T) {
+	const appID = "wx1234567890abcdef"
+	outDir := filepath.Join(t.TempDir(), appID)
+
+	mainPkg := filepath.Join(t.TempDir(), "main.wxapkg")
+	subPkg := filepath.Join(t.TempDir(), "sub.wxapkg")
+	if err := os.WriteFile(mainPkg, buildWxapkg(map[string][]byte{
+		"app-config.json": []byte(`{"appname":"SubFirst","pages":["pages/home/index"],"subPackages":[{"root":"sub","pages":["detail/index"]}]}`),
+		"app-service.js":  []byte(`define("pages/home/index.js", function(require,module,exports){Page({id:"home"});});`),
+		"app-wxss.js": []byte(`
+			var _C = [[".shared-btn{color:#111;}"]];
+			function $gwxShared(label) { return {tag:"view", attr:{class:"shared"}, children:[label]}; }
+			__COMMON_STYLESHEETS__["common/base.wxss"] = [".base{margin:", [0, 16], ";}"];
+			setCssToHead([_C[0]], undefined, {path:"./app.wxss"})();
+		`),
+		"0.webview.js": []byte(`
+			__wxAppCode__["pages/home/index.wxml"] = function(){ return $gwxShared("home"); };
+			setCssToHead([[2, "common/base.wxss"], _C[0]], undefined, {path:"/pages/home/index.wxss"});
+		`),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Subpackage carries nested sub/app-service.js AND colliding 0.webview.js
+	// referencing main-package $gwxShared and _C[0] + rooted stylePath "/sub/detail/index.wxss".
+	if err := os.WriteFile(subPkg, buildWxapkg(map[string][]byte{
+		"sub/app-service.js": []byte(`define("sub/detail/index.js", function(require,module,exports){Page({id:"sub-detail"});});`),
+		"0.webview.js": []byte(`
+			__wxAppCode__["sub/detail/index.wxml"] = function(){ return $gwxShared("sub-detail"); };
+			setCssToHead([[2, "/common/base.wxss"], _C[0], ".detail{padding:", [0, 24], ";}"], undefined, {path:"/sub/detail/index.wxss"});
+		`),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass subPkg BEFORE mainPkg to ensure package ordering is independent of directory scan order.
+	if _, err := DecompilePackages([]string{subPkg, mainPkg}, outDir, appID); err != nil {
+		t.Fatalf("DecompilePackages(subPkg, mainPkg): %v", err)
+	}
+	subJS, err := os.ReadFile(filepath.Join(outDir, "sub", "detail", "index.js"))
+	if err != nil || !strings.Contains(string(subJS), `id:"sub-detail"`) {
+		t.Fatalf("nested sub/app-service.js module missing: err=%v content=%q", err, subJS)
+	}
+	homeWXML, err := os.ReadFile(filepath.Join(outDir, "pages", "home", "index.wxml"))
+	if err != nil || !strings.Contains(string(homeWXML), "home") {
+		t.Fatalf("main 0.webview.js WXML overwritten or missing: err=%v content=%q", err, homeWXML)
+	}
+	subWXML, err := os.ReadFile(filepath.Join(outDir, "sub", "detail", "index.wxml"))
+	if err != nil || !strings.Contains(string(subWXML), "sub-detail") {
+		t.Fatalf("subpackage WXML referencing main $gwxShared failed: err=%v content=%q", err, subWXML)
+	}
+	subWXSS, err := os.ReadFile(filepath.Join(outDir, "sub", "detail", "index.wxss"))
+	if err != nil {
+		t.Fatalf("read sub WXSS: %v", err)
+	}
+	if !strings.Contains(string(subWXSS), `@import "../../common/base.wxss";`) || !strings.Contains(string(subWXSS), ".shared-btn{color:#111;}") {
+		t.Fatalf("subpackage WXSS missing relative @import or _C[0]: %q", subWXSS)
+	}
+}

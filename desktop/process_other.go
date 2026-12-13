@@ -3,8 +3,11 @@
 package main
 
 import (
+	"errors"
 	"os/exec"
 	"runtime"
+	"syscall"
+	"time"
 )
 
 func configureBackgroundProcess(*exec.Cmd) {}
@@ -27,4 +30,18 @@ func showFatalMessage(title, message string) {
 		" with title " + appleScriptLiteral(title) +
 		` buttons {"好"} default button 1 with icon stop`
 	_ = exec.Command("osascript", "-e", script).Run()
+}
+
+// waitForProcess polls until pid exits (up to relaunchWaitTimeout). On Unix,
+// os.Process.Wait only works for direct child processes (returning ECHILD for a
+// parent PID), so signal 0 is used to check liveness.
+func waitForProcess(pid int) {
+	deadline := time.Now().Add(relaunchWaitTimeout)
+	for time.Now().Before(deadline) {
+		err := syscall.Kill(pid, 0)
+		if err != nil && !errors.Is(err, syscall.EPERM) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

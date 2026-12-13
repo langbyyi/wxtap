@@ -96,5 +96,9 @@ describe('code-highlight', () => {
     expect(tricky).toBe('<span class="tok-str"><mark class="code-hit-text">class</mark></span>');
     // 命中值不在行里时原样返回
     expect(markHitText(line, 'missing')).toBe(line);
+    // 搜索实体名（如 quot / amp / ;）绝不能劈开 HTML 转义实体 &quot;
+    expect(markHitText(line, 'quot')).toBe(line);
+    const [withEntityWord] = highlightLines('const label = "quot & value";\n', 'javascript');
+    expect(markHitText(withEntityWord, 'quot')).toContain('&quot;<mark class="code-hit-text">quot</mark> &amp; value&quot;');
   });
 });

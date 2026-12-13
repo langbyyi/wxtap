@@ -499,7 +499,9 @@ function collapseAll() {
   else expandedKeys.value = new Set();
 }
 
+let countsRequest = 0;
 async function refreshCounts() {
+  const req = ++countsRequest;
   const scopes = ['', ...KINDS.map((item) => item.key)];
   const next: Record<string, number> = {};
   try {
@@ -507,7 +509,7 @@ async function refreshCounts() {
       const result = await backend.call<AssetsPage>('assets.list', listParams(0, scope, 1));
       next[scope] = result?.ok === false ? 0 : (result?.total ?? 0);
     }));
-    if (!disposed) kindCounts.value = next;
+    if (!disposed && req === countsRequest) kindCounts.value = next;
   } catch {
     // 计数只是 chips 的展示值：读不到就保留上一份，不打断列表。
   }
@@ -661,6 +663,8 @@ async function exportAssets(event: Event) {
   const params: Record<string, unknown> = { format, save: true };
   if (kindFilter.value) params.kind = kindFilter.value;
   if (hostFilter.value) params.host = hostFilter.value;
+  const q = keyword.value.trim();
+  if (q) params.query = q;
   // 导出与视图同一筛选口径：界面上看到的范围就是导出的范围。
   try {
     const result = await backend.call<ExportResult>('assets.export', params);
@@ -769,9 +773,15 @@ watch(connectedAppID, (appid) => {
 
 watch(targetAppID, (appid, previous) => {
   if (appid === previous) return;
-  // 切换目标时回填该小程序上次用过的云函数名；没有存过的目标保持现状。
+  if (previous) {
+    cloudFnsByApp.value = { ...cloudFnsByApp.value, [previous]: cloudFnsText.value };
+  }
   const savedFns = appid ? cloudFnsByApp.value[appid] : undefined;
-  if (savedFns) cloudFnsText.value = savedFns;
+  if (previous) {
+    cloudFnsText.value = savedFns ?? '';
+  } else if (savedFns !== undefined) {
+    cloudFnsText.value = savedFns;
+  }
   persistTarget();
 });
 
@@ -852,6 +862,7 @@ onBeforeUnmount(() => {
         <div class="toolbar filter-tools">
           <select :value="hostFilter" data-testid="assets-host-filter" aria-label="按主机筛选" @change="selectHost">
             <option value="">全部主机</option>
+            <option v-if="hostFilter && !hosts.some((entry) => entry.host === hostFilter)" :value="hostFilter">{{ hostFilter }}（0）</option>
             <option v-for="entry in hosts" :key="entry.host" :value="entry.host">{{ entry.host }}（{{ entry.count }}）</option>
           </select>
           <input v-model="keyword" data-testid="assets-keyword" class="record-filter" type="search" placeholder="URL / 路径关键词" aria-label="关键词筛选">

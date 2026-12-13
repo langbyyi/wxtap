@@ -55,6 +55,7 @@ const result = ref<AKResult | null>(null);
 const error = ref('');
 // 请求/响应两栏显示的那一次执行。
 const current = ref<Exchange | null>(null);
+let exchangeGeneration = 0;
 
 const modeConfig = computed(() => modes.find((item) => item.value === credentials.mode) ?? modes[0]);
 
@@ -66,6 +67,7 @@ async function verify() {
   }
   busy.value = true;
   error.value = '';
+  const generation = ++exchangeGeneration;
   // 上一次的结果在发起新一次验证时即作废（与「执行」那边的 callResult 同一做法）：
   // 失败时留在屏上的旧 token 与「有效」会被读成这一次的结果——
   // 用户会把旧凭据的 token 复制走。
@@ -73,13 +75,15 @@ async function verify() {
   current.value = null;
   try {
     // 一直取完整 token：它是这条链的中间产出，用户要能看到并复制它。
-    result.value = await backend.call<AKResult>('ak.verify', {
+    const verified = await backend.call<AKResult>('ak.verify', {
       mode: credentials.mode,
       access_key: credentials.accessKey.trim(),
       secret_key: credentials.secretKey.trim(),
       fake_ip: fakeIP.value.trim(),
       include_token: true,
     });
+    if (generation !== exchangeGeneration) return;
+    result.value = verified;
     const verifyURL = hostAndTarget((result.value as AKResult & { request_url?: string }).request_url ?? result.value.endpoint);
     current.value = {
       kind: 'verify',
@@ -90,7 +94,7 @@ async function verify() {
     };
     notify(result.value.valid ? '凭据有效，token 已取得' : '凭据无效或已失效', result.value.valid ? 'success' : 'info');
   } catch (reason) {
-    error.value = messageOf(reason);
+    if (generation === exchangeGeneration) error.value = messageOf(reason);
   } finally {
     busy.value = false;
   }
@@ -143,6 +147,7 @@ async function copyResponse() {
 }
 
 function clearResponse() {
+  ++exchangeGeneration;
   current.value = null;
   result.value = null;
   callResult.value = null;
@@ -298,6 +303,7 @@ async function run() {
   error.value = '';
   callResult.value = null;
   callBusy.value = true;
+  const generation = ++exchangeGeneration;
   try {
     const params: Record<string, string> = {};
     for (const param of ownParams(endpoint)) {
@@ -309,13 +315,15 @@ async function run() {
       const value = (sharedValues.value[param.id] ?? param.default ?? '').trim();
       if (value) params[param.id] = value;
     }
-    callResult.value = await backend.call<CallResult>('wxopen.call', {
+    const called = await backend.call<CallResult>('wxopen.call', {
       mode: credentials.mode,
       access_key: credentials.accessKey.trim(),
       secret_key: credentials.secretKey.trim(),
       endpoint: endpoint.id,
       params,
     });
+    if (generation !== exchangeGeneration) return;
+    callResult.value = called;
     const call = callResult.value;
     const callURL = hostAndTarget(call.url);
     current.value = {
@@ -329,13 +337,14 @@ async function run() {
     const failed = callResult.value.errcode !== 0;
     notify(failed ? `接口返回 errcode ${callResult.value.errcode}` : '接口调用成功', failed ? 'info' : 'success');
   } catch (reason) {
-    error.value = messageOf(reason);
+    if (generation === exchangeGeneration) error.value = messageOf(reason);
   } finally {
     callBusy.value = false;
   }
 }
 
 function clearAll() {
+  ++exchangeGeneration;
   credentials.clear();
   credentials.mode = 'mini';
   fakeIP.value = '';

@@ -22,7 +22,7 @@ type PendingCommand = {
   resolve(value: Record<string, unknown>): void;
   reject(reason: Error): void;
   timeout: ReturnType<typeof setTimeout>;
-  isolated?: { clientId: number; sessionId: string; method: string };
+  isolated?: { clientId: number; sessionId: string; method: string; strictSession?: boolean };
 };
 
 /** One parsed script the target reported via Debugger.scriptParsed. */
@@ -85,7 +85,7 @@ export type CdpBridgeOptions = {
  * after the navigator hook is installed. Before then, inspect accessible
  * frames directly; the page-level window.__wxConfig is undefined. Older builds carry the same
  * fields one level deeper, under accountInfo.appAccount / appContactInfo. */
-export const APP_INFO_EXPRESSION = "(function(){function s(v){return typeof v==='string'?v:''}function nameOf(c){var ai=c.accountInfo||{};var aa=ai.appAccount||{};var ac=c.appContactInfo||{};return s(ai.nickname)||s(ai.nickName)||s(aa.nickname)||s(aa.nickName)||s(ac.nickname)||s(ac.nickName)||s(c.appname)||s(c.appName)||s(c.nickname)||s(c.nickName)}function iconOf(c){var ai=c.accountInfo||{};var aa=ai.appAccount||{};var ac=c.appContactInfo||{};return s(ai.icon)||s(aa.icon)||s(ac.icon)||s(ac.iconUrl)}function frameCfg(w){try{var fs=w&&w.frames;for(var i=0;fs&&i<fs.length;i++){try{var f=fs[i];if(f.wx&&f.__wxConfig)return f.__wxConfig}catch(e){}}}catch(e){}return null}function cfg(){try{var f=window.nav&&window.nav.wxFrame;if(f&&f.__wxConfig)return f.__wxConfig}catch(e){}try{if(window.__wxConfig)return window.__wxConfig}catch(e){}try{if(window.wx&&window.wx.__wxConfig)return window.wx.__wxConfig}catch(e){}try{var p=window.parent;if(p&&p!==window&&p.__wxConfig)return p.__wxConfig}catch(e){}return null}try{var c=cfg();if(!c){try{var info=window.wx&&window.wx.getAccountInfoSync&&window.wx.getAccountInfoSync();var mp=info&&info.miniProgram;if(mp&&mp.appId)return JSON.stringify({appid:s(mp.appId),name:s(mp.nickname)||s(mp.nickName),icon:s(mp.icon)})}catch(e){}c=frameCfg(window);if(!c)try{c=frameCfg(window.parent)}catch(e){}}if(c){var ai=c.accountInfo||{};var aa=ai.appAccount||{};return JSON.stringify({appid:s(aa.appId)||s(ai.appId)||s(c.appid),name:nameOf(c),icon:iconOf(c)})}return JSON.stringify({})}catch(e){return JSON.stringify({})}})()";
+export const APP_INFO_EXPRESSION = "(function(){function s(v){return typeof v==='string'?v:''}function nameOf(c){var ai=c.accountInfo||{};var aa=ai.appAccount||{};var ac=c.appContactInfo||{};return s(ai.nickname)||s(ai.nickName)||s(aa.nickname)||s(aa.nickName)||s(ac.nickname)||s(ac.nickName)||s(c.appname)||s(c.appName)||s(c.nickname)||s(c.nickName)}function iconOf(c){var ai=c.accountInfo||{};var aa=ai.appAccount||{};var ac=c.appContactInfo||{};return s(ai.icon)||s(aa.icon)||s(ac.icon)||s(ac.iconUrl)}function frameCfg(w){try{var fs=w&&w.frames;for(var i=0;fs&&i<fs.length;i++){try{var f=fs[i];if(f.wx&&f.__wxConfig)return f.__wxConfig}catch(e){}}}catch(e){}return null}function cfg(){try{var f=window.nav&&window.nav.wxFrame;if(f&&f.__wxConfig)return f.__wxConfig}catch(e){}try{if(window.__wxConfig)return window.__wxConfig}catch(e){}try{if(window.wx&&window.wx.__wxConfig)return window.wx.__wxConfig}catch(e){}try{var p=window.parent;if(p&&p!==window&&p.__wxConfig)return p.__wxConfig}catch(e){}return null}try{var c=cfg();if(!c){try{var info=window.wx&&window.wx.getAccountInfoSync&&window.wx.getAccountInfoSync();var mp=info&&info.miniProgram;if(mp&&mp.appId)return JSON.stringify({appid:s(mp.appId),name:s(mp.nickname)||s(mp.nickName),icon:s(mp.icon)})}catch(e){}c=frameCfg(window);if(!c)try{c=frameCfg(window.parent)}catch(e){}}if(c){var ai=c.accountInfo||{};var aa=ai.appAccount||{};return JSON.stringify({appid:s(aa.appId)||s(ai.appId)||s(c.appId)||s(c.appid),name:nameOf(c),icon:iconOf(c)})}return JSON.stringify({})}catch(e){return JSON.stringify({})}})()";
 
 /** Target titles that are the shell, not the miniapp's own name. AppIndex and
  * GameIndex are WMPF's names for the appservice page frame itself (the mini
@@ -128,6 +128,9 @@ export class CdpBridge {
   private readonly retiredProbeSessions = new Map<number, Set<string>>();
   private readonly probesInFlight = new Set<number>();
   private readonly probeAttachments = new Map<number, { clientId: number; targetId: string; sessionId?: string; released?: boolean }>();
+  private readonly identityAttachTargets = new Map<number, Set<string>>();
+  private readonly identityAttachCommands = new Map<number, { clientId: number; targetId: string }>();
+  private readonly identitySessions = new Map<number, Set<string>>();
   // 页内 console 钩子对本 realm 的覆盖范围：errors 在 install() 成功后即成立
   // （hookErrors 无条件挂载），full 还要求 console.* 本身包得上（WMPF 锁住
   // console 时页内只剩错误钩子）。CDP 事件源对页内已覆盖的类别不再重复上报。
@@ -146,7 +149,11 @@ export class CdpBridge {
   private readonly devtools = new Set<Peer>();
   private readonly pending = new Map<number, PendingCommand>();
   private nextSequence = 0;
-  private nextCommandId = 80000;
+  // Both internal ranges live >= 1_000_000_000 (which forwardDevtools rejects
+  // Keep internal command IDs in [500_000_000, 999_999_999]: disjoint from
+  // Chrome DevTools' sequential IDs (1, 2, ...) and strictly below the
+  // [1_000_000_000, 2_147_483_647] private isolated probe range.
+  private nextCommandId = 500_000_000;
   // A disjoint CDP id range keeps even timed-out probe replies private
   // without retaining an unbounded history of completed commands.
   private nextProbeCommandId = 1_000_000_000;
@@ -169,7 +176,11 @@ export class CdpBridge {
         if (!this.miniapps.has(clientId) || !this.lockEnabled || this.lockedClientId !== clientId) throw new Error("H5 来源连接已变化，请锁定目标后刷新");
         return this.pageGeneration;
       },
-      allocateId: () => this.nextProbeCommandId++,
+      allocateId: () => {
+        const id = this.allocateProbeCommandId();
+        if (id > 2_147_483_647) throw new Error("CDP 命令 ID 已耗尽，请重启引擎");
+        return id;
+      },
       send: (clientId, packet) => {
         const entry = this.miniapps.get(clientId);
         if (!entry) throw new Error("H5 来源连接已断开");
@@ -198,6 +209,11 @@ export class CdpBridge {
     this.h5.invalidate(id, "H5 来源连接已断开", true);
     this.probeSessions.delete(id);
     this.retiredProbeSessions.delete(id);
+    this.identityAttachTargets.delete(id);
+    this.identitySessions.delete(id);
+    for (const [commandId, entry] of this.identityAttachCommands) {
+      if (entry.clientId === id) this.identityAttachCommands.delete(commandId);
+    }
     for (const [commandId, attachment] of this.probeAttachments) {
       if (attachment.clientId === id) this.probeAttachments.delete(commandId);
     }
@@ -216,8 +232,9 @@ export class CdpBridge {
     this.contexts.delete(id);
     if (this.miniapps.delete(id) && this.lockedClientId === id) {
       this.lockedClientId = undefined;
-      // 锁定目标下线：覆盖标志随它的 realm 一起作废（同 setupContext 分支）。
+      // 锁定目标下线：覆盖标志与调试快照随它的 realm 一起作废（同 setupContext 分支）。
       this.resetConsolePageCoverage();
+      this.resetDebugSnapshot();
     }
   }
 
@@ -242,9 +259,9 @@ export class CdpBridge {
     if (switching) {
       if (this.lockedClientId !== undefined) this.h5.invalidate(this.lockedClientId, "锁定目标已切换");
       this.pageGeneration += 1;
-      // 页内覆盖标志描述的是旧锁定 realm：新 realm 还没装过页内钩子，不清零的
-      // 话 CDP 事件源会按旧状态丢掉新 realm 的 console 事件，直到重装才自愈。
+      // 页内覆盖标志与调试快照描述的是旧锁定 realm：切换时一并清零。
       this.resetConsolePageCoverage();
+      this.resetDebugSnapshot();
     }
     this.lockEnabled = true;
     this.lockedClientId = id;
@@ -267,6 +284,7 @@ export class CdpBridge {
       // 解锁后事件来自所有连接：旧 realm 的覆盖状态对新来源一无所知，
       // 宁可让 CDP 多报（有 hook.install 的回执再压回去），也不能漏报。
       this.resetConsolePageCoverage();
+      this.resetDebugSnapshot();
       return;
     }
     // Re-locking without a target must not silently resume fan-out: pin the
@@ -278,6 +296,7 @@ export class CdpBridge {
         this.lockedClientId = ids[ids.length - 1];
         this.pageGeneration += 1;
         this.resetConsolePageCoverage();
+        this.resetDebugSnapshot();
       }
     }
     if (this.lockedClientId !== undefined && this.reloadedPausePolicies.has(this.lockedClientId)) {
@@ -307,7 +326,7 @@ export class CdpBridge {
     if (source === undefined || (source.appid === "" && source.name === "")) {
       return undefined;
     }
-    return { appid: source.appid, name: source.name };
+    return { appid: source.appid, name: source.name, ...(source.icon !== "" ? { icon: source.icon } : {}) };
   }
 
   addDevtools(peer: Peer): void {
@@ -337,8 +356,20 @@ export class CdpBridge {
 
   forwardDevtools(payload: string): void {
     const command = parseObject(payload);
+    if (typeof command?.id === "number" && (!Number.isSafeInteger(command.id) || command.id < 0)) {
+      this.broadcast(JSON.stringify({ id: command.id, error: { code: -32600, message: "CDP 命令 ID 必须是非负安全整数" } }));
+      return;
+    }
     if (typeof command?.id === "number" && command.id >= 1_000_000_000) {
       this.broadcast(JSON.stringify({ id: command.id, error: { code: -32600, message: "CDP 命令 ID 位于内部验证保留区间，请使用小于 1000000000 的非负整数" } }));
+      return;
+    }
+    if (typeof command?.id === "number" && command.id >= 500_000_000) {
+      this.broadcast(JSON.stringify({ id: command.id, error: { code: -32600, message: "CDP 命令 ID 位于内部命令保留区间，请使用小于 500000000 的非负整数" } }));
+      return;
+    }
+    if (typeof command?.id === "number" && this.pending.has(command.id)) {
+      this.broadcast(JSON.stringify({ id: command.id, error: { code: -32600, message: "CDP 命令 ID 与正在执行的内部命令冲突，请更换 ID 后重试" } }));
       return;
     }
     if (command?.method === "Target.attachToTarget" && isRecord(command.params) && this.probeOwnsTarget(textOf(command.params.targetId))) {
@@ -351,7 +382,7 @@ export class CdpBridge {
       return;
     }
     if (command !== undefined) this.invalidateExternalPauseCommand(textOf(command.method));
-    this.sendToActive(payload, this.nextCommandId++);
+    this.sendToActive(payload, typeof command?.id === "number" ? command.id : 0);
   }
 
   sendCommand(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -365,7 +396,7 @@ export class CdpBridge {
     if (this.miniapps.size === 0) {
       return Promise.reject(new Error("no miniapp connected"));
     }
-    const id = this.nextCommandId++;
+    const id = this.allocateCommandId();
     const payload = JSON.stringify({ id, method, params });
     this.sendToActive(payload, id);
     return new Promise((resolve, reject) => {
@@ -391,22 +422,26 @@ export class CdpBridge {
     }
     if (message.category === "setupContext" && clientId !== undefined) {
       this.h5.invalidate(clientId, "小程序页面上下文已重建");
+      this.identityAttachTargets.delete(clientId);
+      for (const [commandId, attachment] of this.probeAttachments) {
+        if (attachment.clientId === clientId) this.probeAttachments.delete(commandId);
+      }
       this.pausedPeers.delete(clientId);
       // realm 重建 = 该连接的全部执行上下文作废重造：注册表必须清空，否则
       // 旧 context id 以死条目残留，list_contexts 会把已销毁的上下文当活的报。
       this.contexts.delete(clientId);
       // Only the active realm drives hook auto-injection. A background
       // miniapp refreshing must not make the status poller reinstall hooks
-      // in the locked realm.
+      // in the locked realm or clear the locked realm's console coverage.
       const activeRealm = !this.lockEnabled || this.lockedClientId === undefined || clientId === this.lockedClientId;
       if (activeRealm) {
         this.pageGeneration += 1;
+        this.resetConsolePageCoverage();
+        this.resetDebugSnapshot();
       }
-      // 新 realm 的页内 console 钩子随旧 realm 一起消失了：覆盖标志归零，
-      // 在 hook.install 重装成功之前 CDP 事件源照常上报，错误不会丢。
-      this.resetConsolePageCoverage();
       this.scheduleIdentityProbe(clientId);
       this.enableConsoleEvents(clientId);
+      this.enableDebuggerIfWanted(clientId, activeRealm);
       this.reconfirmPausePolicy(clientId);
     }
     if (message.category !== "chromeDevtoolsResult") {
@@ -426,8 +461,25 @@ export class CdpBridge {
           this.scheduleProbeRelease(attachment.clientId);
           return;
         }
+        if (clientId !== undefined && sessionId !== "" && this.identityAttachTargets.get(clientId)?.has(targetId) && !this.h5.owns(clientId, targetId)) {
+          this.identityAttachTargets.get(clientId)?.delete(targetId);
+          this.rememberIdentitySession(clientId, sessionId);
+          return;
+        }
       }
       const pending = typeof response.id === "number" ? this.pending.get(response.id) : undefined;
+      const identityAttach = typeof response.id === "number" ? this.identityAttachCommands.get(response.id) : undefined;
+      if (identityAttach !== undefined && identityAttach.clientId === clientId && textOf(response.sessionId) === "") {
+        this.identityAttachCommands.delete(response.id as number);
+        this.identityAttachTargets.get(clientId)?.delete(identityAttach.targetId);
+        const identitySessionId = sessionIdOf(response);
+        if (identitySessionId !== "") {
+          this.rememberIdentitySession(clientId, identitySessionId);
+          if (pending === undefined) {
+            void this.sendCommandTo(clientId, "Target.detachFromTarget", { sessionId: identitySessionId }, 2000, "", true).catch(() => undefined);
+          }
+        }
+      }
       const attachment = typeof response.id === "number" ? this.probeAttachments.get(response.id) : undefined;
       if (attachment !== undefined && attachment.clientId === clientId && textOf(response.sessionId) === "") {
         this.probeAttachments.delete(response.id as number);
@@ -438,7 +490,12 @@ export class CdpBridge {
         }
       }
       if (typeof response.id === "number" && response.id >= 1_000_000_000) {
-        if (pending?.isolated !== undefined && clientId === pending.isolated.clientId && textOf(response.sessionId) === pending.isolated.sessionId) {
+        const replySession = textOf(response.sessionId);
+        const sessionMatches = pending?.isolated !== undefined && (
+          replySession === pending.isolated.sessionId ||
+          (!pending.isolated.strictSession && replySession === "")
+        );
+        if (pending?.isolated !== undefined && clientId === pending.isolated.clientId && sessionMatches) {
           clearTimeout(pending.timeout);
           this.pending.delete(response.id);
           pending.resolve(response);
@@ -447,11 +504,15 @@ export class CdpBridge {
       }
       const session = clientId === undefined ? undefined : this.probeSessions.get(clientId);
       const eventSession = textOf(response.sessionId) || (isRecord(response.params) ? textOf(response.params.sessionId) : "");
+      if (clientId !== undefined && eventSession !== "" && this.identitySessions.get(clientId)?.has(eventSession)) return;
       if (clientId !== undefined && this.retiredProbeSessions.get(clientId)?.has(eventSession)) return;
       if (session !== undefined && response.method === "Target.detachedFromTarget" && isRecord(response.params) && response.params.sessionId === session) {
         this.retireProbeSession(clientId as number, session);
-        for (const attachment of this.probeAttachments.values()) {
-          if (attachment.clientId === clientId && attachment.sessionId === session) attachment.released = true;
+        for (const [commandId, attachment] of this.probeAttachments) {
+          if (attachment.clientId === clientId && attachment.sessionId === session) {
+            attachment.released = true;
+            this.probeAttachments.delete(commandId);
+          }
         }
         for (const [commandId, pending] of this.pending) {
           if (pending.isolated !== undefined && pending.isolated.clientId === clientId && pending.isolated.sessionId === session) {
@@ -518,7 +579,7 @@ export class CdpBridge {
   /** Runtime execution-context lifecycle events, per connection: created /
    * destroyed / cleared feed the registry listContexts reads. */
   private captureContextEvent(clientId: number | undefined, response: Record<string, unknown>): void {
-    if (clientId === undefined) {
+    if (clientId === undefined || textOf(response.sessionId) !== "") {
       return;
     }
     const params = isRecord(response.params) ? response.params : {};
@@ -569,11 +630,15 @@ export class CdpBridge {
       return;
     }
     this.consoleEnabled.add(clientId);
-    void this.sendCommandTo(clientId, "Runtime.enable", {}, 8000).catch(() => {
-      // 启用失败不致命：事件收不到时界面就是没有 console 输出，不影响其它功能。
-      // 标记撤掉，让该连接下次 setupContext（或被切换为锁定目标）时重试。
-      this.consoleEnabled.delete(clientId);
-    });
+    void this.sendCommandTo(clientId, "Runtime.enable", {}, 8000, "", true)
+      .then((response) => {
+        if (isRecord(response.error)) this.consoleEnabled.delete(clientId);
+      })
+      .catch(() => {
+        // 启用失败不致命：事件收不到时界面就是没有 console 输出，不影响其它功能。
+        // 标记撤掉，让该连接下次 setupContext（或被切换为锁定目标）时重试。
+        this.consoleEnabled.delete(clientId);
+      });
   }
 
   /** hook.install(console) 的回执：告诉 CDP 事件源页内钩子覆盖了哪些类别，
@@ -595,6 +660,17 @@ export class CdpBridge {
   private resetConsolePageCoverage(): void {
     this.consolePageErrors = false;
     this.consolePageFull = false;
+  }
+
+  private resetDebugSnapshot(): void {
+    if (this.debugPaused) {
+      this.debugPaused = false;
+      this.debugResumedSeq += 1;
+    }
+    this.debugCallFrames = [];
+    this.debugReason = "";
+    this.debugScripts.clear();
+    this.debugScriptsTruncated = 0;
   }
 
   /** Debug session requested: sends Debugger.enable on the active target once
@@ -635,10 +711,14 @@ export class CdpBridge {
       return;
     }
     this.debuggerEnabled.add(id);
-    void this.sendCommand("Debugger.enable", {}, 8000).catch(() => {
-      // 与 console 同一策略：启用失败只意味着拿不到调试事件，不拖垮其它功能。
-      this.debuggerEnabled.delete(id);
-    });
+    void this.sendCommandTo(id, "Debugger.enable", {}, 8000, "", true)
+      .then((response) => {
+        if (isRecord(response.error)) this.debuggerEnabled.delete(id);
+      })
+      .catch(() => {
+        // 与 console 同一策略：启用失败只意味着拿不到调试事件，不拖垮其它功能。
+        this.debuggerEnabled.delete(id);
+      });
   }
 
   /** Enumerate one connection and return its identity with the same snapshot. */
@@ -676,7 +756,7 @@ export class CdpBridge {
     this.probesInFlight.add(clientId);
     const send = async (method: string, params: Record<string, unknown>, sessionId = "") => {
       checkTarget();
-      const response = await this.sendCommandTo(clientId, method, params, 8000, sessionId, true);
+      const response = await this.sendCommandTo(clientId, method, params, 8000, sessionId, true, method === "Target.attachToTarget", true);
       if (isRecord(response.error)) throw new Error(`${method}: ${textOf(response.error.message, "CDP 命令失败")}`);
       if (!isRecord(response.result)) throw new Error(`${method}: CDP 未返回有效回执`);
       return response.result;
@@ -688,7 +768,7 @@ export class CdpBridge {
       if (leftover !== undefined) {
         await this.releaseProbeSession(clientId);
       }
-      if ([...this.probeAttachments.values()].some((entry) => entry.clientId === clientId)) {
+      if ([...this.probeAttachments.values()].some((entry) => entry.clientId === clientId && !entry.released)) {
         throw new Error("上次附加尚未获得回执，请等待或重新连接小程序后再验证");
       }
       const targets = await send("Target.getTargets", {});
@@ -738,7 +818,7 @@ export class CdpBridge {
   }
 
   private probeOwnsTarget(targetId: string): boolean {
-    return [...this.probeAttachments.values()].some((entry) => entry.targetId === targetId && (!this.lockEnabled || entry.clientId === this.lockedClientId));
+    return [...this.probeAttachments.values()].some((entry) => !entry.released && entry.targetId === targetId && (!this.lockEnabled || entry.clientId === this.lockedClientId));
   }
 
   private scheduleProbeRelease(clientId: number): void {
@@ -760,8 +840,11 @@ export class CdpBridge {
       // A matching detached event independently confirms the session is gone.
     }
     this.retireProbeSession(clientId, sessionId);
-    for (const attachment of this.probeAttachments.values()) {
-      if (attachment.clientId === clientId && attachment.sessionId === sessionId) attachment.released = true;
+    for (const [commandId, attachment] of this.probeAttachments) {
+      if (attachment.clientId === clientId && attachment.sessionId === sessionId) {
+        attachment.released = true;
+        this.probeAttachments.delete(commandId);
+      }
     }
   }
 
@@ -871,6 +954,9 @@ export class CdpBridge {
    * cdp.debug readers. Events from non-locked connections never reach here —
    * receiveMiniapp drops them before the event branch. */
   private captureDebuggerEvent(message: Record<string, unknown>): void {
+    if (textOf(message.sessionId) !== "") {
+      return;
+    }
     const method = message.method;
     if (typeof method !== "string" || !method.startsWith("Debugger.")) {
       return;
@@ -1056,7 +1142,7 @@ export class CdpBridge {
    * entry (the browser-wide list covers every running applet). */
   private async appidFromTargets(id: number): Promise<{ appid: string; title: string; targetId: string } | undefined> {
     try {
-      const response = await this.sendCommandTo(id, "Target.getTargets", {}, 8000);
+      const response = await this.sendCommandTo(id, "Target.getTargets", {}, 8000, "", true);
       const infos = (response.result as { targetInfos?: Array<{ url?: unknown; title?: unknown; targetId?: unknown }> } | undefined)?.targetInfos;
       if (!Array.isArray(infos)) {
         return undefined;
@@ -1113,26 +1199,40 @@ export class CdpBridge {
   private async evaluateIdentity(id: number, targetId: string): Promise<Record<string, unknown>> {
     if (targetId !== "") {
       try {
-        const attached = await this.sendCommandTo(id, "Target.attachToTarget", { targetId, flatten: true }, 8000);
+        const attached = await this.sendCommandTo(id, "Target.attachToTarget", { targetId, flatten: true }, 8000, "", true, false, false, true);
         const sessionId = sessionIdOf(attached);
         if (sessionId !== "") {
+          this.rememberIdentitySession(id, sessionId);
           try {
             return await this.sendCommandTo(id, "Runtime.evaluate", {
               expression: APP_INFO_EXPRESSION,
               returnByValue: true,
-            }, 8000, sessionId);
+            }, 8000, sessionId, true);
           } finally {
-            void this.sendCommandTo(id, "Target.detachFromTarget", { sessionId }, 2000).catch(() => undefined);
+            void this.sendCommandTo(id, "Target.detachFromTarget", { sessionId }, 2000, "", true).catch(() => undefined);
           }
         }
       } catch {
+        this.identityAttachTargets.get(id)?.delete(targetId);
         // The page target did not attach. The browser context is the remaining probe.
       }
     }
     return this.sendCommandTo(id, "Runtime.evaluate", {
       expression: APP_INFO_EXPRESSION,
       returnByValue: true,
-    }, 8000);
+    }, 8000, "", true);
+  }
+
+  private rememberIdentitySession(clientId: number, sessionId: string): void {
+    let sessions = this.identitySessions.get(clientId);
+    if (sessions === undefined) {
+      sessions = new Set<string>();
+      this.identitySessions.set(clientId, sessions);
+    }
+    sessions.add(sessionId);
+    if (sessions.size > 64) {
+      sessions.delete(sessions.values().next().value ?? "");
+    }
   }
 
   private publishIdentity(id: number, appid: string, name: string, icon = ""): void {
@@ -1150,29 +1250,73 @@ export class CdpBridge {
   }
 
   /** Sends a command to one specific miniapp connection. */
-  private sendCommandTo(id: number, method: string, params: Record<string, unknown>, timeoutMs: number, sessionId = "", isolated = false): Promise<Record<string, unknown>> {
+  private sendCommandTo(
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    sessionId = "",
+    isolated = false,
+    trackProbeAttachment = false,
+    strictSession = false,
+    trackIdentityAttachment = false,
+  ): Promise<Record<string, unknown>> {
     const entry = this.miniapps.get(id);
     if (entry === undefined) {
       return Promise.reject(new Error("no miniapp connected"));
     }
-    const commandId = isolated ? this.nextProbeCommandId++ : this.nextCommandId++;
-    if (commandId > 2_147_483_647) return Promise.reject(new Error("CDP 命令 ID 已耗尽，请重新连接"));
-    if (isolated && method === "Target.attachToTarget") {
+    const commandId = isolated ? this.allocateProbeCommandId() : this.allocateCommandId();
+    if (commandId > 2_147_483_647) return Promise.reject(new Error("CDP 命令 ID 已耗尽，请重启引擎"));
+    if (trackProbeAttachment && isolated && method === "Target.attachToTarget") {
       this.probeAttachments.set(commandId, { clientId: id, targetId: textOf(params.targetId) });
+    }
+    if (trackIdentityAttachment && isolated && method === "Target.attachToTarget") {
+      const targetId = textOf(params.targetId);
+      let targets = this.identityAttachTargets.get(id);
+      if (targets === undefined) {
+        targets = new Set<string>();
+        this.identityAttachTargets.set(id, targets);
+      }
+      targets.add(targetId);
+      this.identityAttachCommands.set(commandId, { clientId: id, targetId });
     }
     const command: Record<string, unknown> = { id: commandId, method, params };
     if (sessionId !== "") {
       command.sessionId = sessionId;
     }
     const payload = JSON.stringify(command);
-    this.sendTo(entry.peer, payload, commandId);
+    try {
+      this.sendTo(entry.peer, payload, commandId);
+    } catch (error) {
+      this.probeAttachments.delete(commandId);
+      const identityEntry = this.identityAttachCommands.get(commandId);
+      if (identityEntry !== undefined) {
+        this.identityAttachCommands.delete(commandId);
+        this.identityAttachTargets.get(id)?.delete(identityEntry.targetId);
+      }
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pending.delete(commandId);
         reject(new Error(`CDP command timed out: ${method}`));
       }, timeoutMs);
-      this.pending.set(commandId, { resolve, reject, timeout, ...(isolated ? { isolated: { clientId: id, sessionId, method } } : {}) });
+      this.pending.set(commandId, { resolve, reject, timeout, ...(isolated ? { isolated: { clientId: id, sessionId, method, strictSession } } : {}) });
     });
+  }
+
+  private allocateProbeCommandId(): number {
+    if (this.nextProbeCommandId > 2_147_483_647) {
+      return 2_147_483_648;
+    }
+    return this.nextProbeCommandId++;
+  }
+
+  private allocateCommandId(): number {
+    if (this.nextCommandId >= 1_000_000_000) {
+      this.nextCommandId = 500_000_000;
+    }
+    return this.nextCommandId++;
   }
 
   /** Routing: while a lock target exists only it receives traffic,
@@ -1185,7 +1329,11 @@ export class CdpBridge {
     const locked = this.lockedClientId !== undefined ? this.miniapps.get(this.lockedClientId) : undefined;
     const targets = locked !== undefined ? [locked] : [...this.miniapps.values()];
     for (const entry of targets) {
-      this.sendTo(entry.peer, payload, operationId);
+      try {
+        this.sendTo(entry.peer, payload, operationId);
+      } catch {
+        // Ignore a peer that entered CLOSING/CLOSED mid-send.
+      }
     }
   }
 
@@ -1202,7 +1350,11 @@ export class CdpBridge {
 
   private broadcast(payload: string): void {
     for (const peer of this.devtools) {
-      peer.send(payload);
+      try {
+        peer.send(payload);
+      } catch {
+        // Ignore a peer that entered CLOSING/CLOSED mid-broadcast.
+      }
     }
   }
 }

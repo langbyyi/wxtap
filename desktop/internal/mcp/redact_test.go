@@ -123,3 +123,88 @@ func TestRedactBody(t *testing.T) {
 		t.Fatalf("无敏感内容必须如实报 changed=false: %s", out)
 	}
 }
+
+func TestRedactAdjacentPhonesDepthLimitAndTruncatedJSON(t *testing.T) {
+	if got := redactString("contacts: 13812345678,13987654321 ts=1700000000000"); got != "contacts: <phone>,<phone> ts=1700000000000" {
+		t.Fatalf("adjacent phones or timestamp mishandled: %s", got)
+	}
+
+	truncatedJSON := []byte(`{"code":0,"data":{"session_key":"abcdef1234567890","note":"truncated`)
+	out, changed := redactBody(truncatedJSON)
+	if !changed || strings.Contains(string(out), "abcdef1234567890") || !strings.Contains(string(out), "ab…90") {
+		t.Fatalf("truncated JSON must still mask sensitive key fragments: %s (changed=%v)", out, changed)
+	}
+
+	// Build a tree deeper than redactMaxDepth and verify it fails closed.
+	var deep any = map[string]any{"token": "Bearer secret1234567890"}
+	for i := 0; i <= redactMaxDepth+2; i++ {
+		deep = map[string]any{"nest": deep}
+	}
+	maskedDeep := redactAny(deep)
+	rawBytes := strings.Builder{}
+	var walkCheck func(any)
+	walkCheck = func(v any) {
+		switch typed := v.(type) {
+		case map[string]any:
+			for _, item := range typed {
+				walkCheck(item)
+			}
+		case string:
+			rawBytes.WriteString(typed)
+		}
+	}
+	walkCheck(maskedDeep)
+	if strings.Contains(rawBytes.String(), "secret1234567890") || !strings.Contains(rawBytes.String(), "<redacted: limit exceeded>") {
+		t.Fatalf("over-depth subtree must fail closed, got: %s", rawBytes.String())
+	}
+}
+
+func TestRedactEscapeSafetyCmdJSONQueryParamsAndJWT(t *testing.T) {
+	if got := maskString(""); got != "" {
+		t.Fatalf("empty string must stay empty, got %q", got)
+	}
+
+	// Trailing escaped quote inside a JSON string value must never produce an unclosed \" literal.
+	escapedVal := `{"token":"secret_with_quote\"","next":"keep"}`
+	redactedJSON := redactString(escapedVal)
+	if strings.Contains(redactedJSON, "secret_with_quote") || !strings.Contains(redactedJSON, `"next":"keep"`) {
+		t.Fatalf("escape-splitting corrupted JSON string: %s", redactedJSON)
+	}
+
+	// Double-encoded JSON string under a non-sensitive key.
+	doubleEncoded := `{"payload":"{\"access_token\":\"LTAI5tABCDEFghijklmnop\"}"}`
+	redactedDouble := redactString(doubleEncoded)
+	if strings.Contains(redactedDouble, "LTAI5tABCDEFghijklmnop") {
+		t.Fatalf("double-encoded JSON token leaked: %s", redactedDouble)
+	}
+
+	// Windows cmd curl --data-raw with \" escaped quotes and URL query token.
+	cmdLine := `curl -k -X POST "https://api.example.com/v1?access_token=tok_1234567890&page=1" -H "Cookie: sid=\"abcdef123456\"" --data-raw "{\"token\":\"LTAI5tABCDEFghijklmnop\"}"`
+	maskedCmd := redactCurl(cmdLine)
+	for _, secret := range []string{"tok_1234567890", "abcdef123456", "LTAI5tABCDEFghijklmnop"} {
+		if strings.Contains(maskedCmd, secret) {
+			t.Fatalf("cmd curl leaked %q: %s", secret, maskedCmd)
+		}
+	}
+	unescapedQuotes := 0
+	for i := 0; i < len(maskedCmd); i++ {
+		if maskedCmd[i] == '\\' {
+			i++
+			continue
+		}
+		if maskedCmd[i] == '"' {
+			unescapedQuotes++
+		}
+	}
+	if unescapedQuotes%2 != 0 {
+		t.Fatalf("redacted cmd curl has unbalanced quotes (%d): %s", unescapedQuotes, maskedCmd)
+	}
+
+	// Free-text JWT and Bearer token redaction.
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	freeText := "auth=Bearer mySecretBearerToken12345 jwt=" + jwt
+	maskedFree := redactString(freeText)
+	if strings.Contains(maskedFree, "mySecretBearerToken12345") || strings.Contains(maskedFree, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c") {
+		t.Fatalf("Bearer or JWT leaked in free text: %s", maskedFree)
+	}
+}

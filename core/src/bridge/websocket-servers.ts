@@ -1,6 +1,6 @@
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
-import { CdpBridge, type Peer } from "./cdp-bridge.js";
+import type { CdpBridge, Peer } from "./cdp-bridge.js";
 
 // The miniapp and CDP sockets are local debug channels, and CORS does not
 // apply to WebSocket: without an origin gate any page the user visits could
@@ -70,11 +70,11 @@ export class WmpfSocketServers {
 
   private attachDebugServer(server: WebSocketServer): void {
     server.on("connection", (socket) => {
-      const peer = asPeer(socket);
-      const clientId = this.bridge.addMiniapp(peer);
       // Without an error listener ws re-emits protocol errors as unhandled
       // 'error' events, which would take the whole core process down.
       socket.on("error", () => socket.terminate());
+      const peer = asPeer(socket);
+      const clientId = this.bridge.addMiniapp(peer);
       socket.on("message", (data, isBinary) => {
         if (isBinary) {
           this.bridge.receiveMiniapp(toBuffer(data), clientId);
@@ -86,22 +86,27 @@ export class WmpfSocketServers {
 
   private attachCdpServer(server: WebSocketServer): void {
     server.on("connection", (socket, request) => {
+      socket.on("error", () => socket.terminate());
       const peer = asPeer(socket);
       const path = request.url ?? "/";
       const h5 = /^\/devtools\/h5\/([1-9]\d*)\/([A-Za-z0-9._-]{1,128})$/.exec(path);
       if (path.startsWith("/devtools/h5") && (!h5 || !Number.isSafeInteger(Number(h5[1])))) {
-        socket.close(1008, "Invalid H5 endpoint"); return;
+        socket.close(1008, "Invalid H5 endpoint");
+        return;
       }
       if (h5) {
-        socket.once("close", () => { void this.bridge.removeH5Devtools(peer).catch((error: unknown) => console.error(`[core] ${String(error)}`)); });
+        socket.once("close", () => {
+          void this.bridge.removeH5Devtools(peer).catch((error: unknown) => console.error(`[core] ${String(error)}`));
+        });
         void this.bridge.addH5Devtools(peer, Number(h5[1]), h5[2]).catch((error: unknown) => {
           if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ method: "Inspector.detached", params: { reason: error instanceof Error ? error.message : String(error) } }));
             socket.close(1011, "H5 connection failed");
           }
         });
-      } else this.bridge.addDevtools(peer);
-      socket.on("error", () => socket.terminate());
+      } else {
+        this.bridge.addDevtools(peer);
+      }
       socket.on("message", (data, isBinary) => {
         if (!isBinary) {
           const payload = toBuffer(data).toString("utf8");
@@ -118,6 +123,7 @@ function verifyHandshakeOrigin(origin: string | undefined, port: number): boolea
   if (isAllowedOrigin(origin)) return true;
   // One line per distinct origin so a hostile page cannot flood the log.
   if (origin !== undefined && !reportedOrigins.has(origin)) {
+    if (reportedOrigins.size >= 256) reportedOrigins.clear();
     reportedOrigins.add(origin);
     console.error(`[core] 已拒绝 ${port} 端口上来自 ${origin} 的 WebSocket 握手：来源不是本机`);
   }
@@ -139,7 +145,20 @@ function isAllowedOrigin(origin: string | undefined): boolean {
 }
 
 function asPeer(socket: WebSocket): Peer {
-  return { send: (message) => socket.send(message), close: (code, reason) => socket.close(code, reason) };
+  return {
+    send: (message) => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(message);
+      }
+    },
+    close: (code, reason) => {
+      try {
+        socket.close(code, reason);
+      } catch {
+        socket.terminate();
+      }
+    },
+  };
 }
 
 function toBuffer(data: RawData): Buffer {
@@ -150,8 +169,16 @@ function toBuffer(data: RawData): Buffer {
 
 function waitForListening(server: WebSocketServer): Promise<void> {
   return new Promise((resolve, reject) => {
-    server.once("listening", resolve);
-    server.once("error", reject);
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    const onError = (error: Error) => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    server.once("listening", onListening);
+    server.once("error", onError);
   });
 }
 

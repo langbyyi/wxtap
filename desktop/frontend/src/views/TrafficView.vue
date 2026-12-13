@@ -145,8 +145,15 @@ function isSettled(item?: TrafficSummary): boolean {
   return status === 'success' || status === 'fail';
 }
 
+// 在飞期间被挡下的标签页：等当前那次读完就补读（见 loadBody）
+let pendingPart: BodyPart | undefined;
+let bodyReqSeq = 0;
+
 // 正文缓存与选中项同生死：换记录、按条件重来、选中项从结果里消失，都要一起清。
 function clearBodies() {
+  ++bodyReqSeq;
+  pendingPart = undefined;
+  bodyLoading.value = false;
   bodies.value = {};
   bodyReadStatus.value = {};
 }
@@ -163,8 +170,6 @@ let disposed = false;
 let lastRefreshAt = 0;
 let availableTimer: ReturnType<typeof setTimeout> | undefined;
 let stopAvailableEvents = () => {};
-// 在飞期间被挡下的标签页：等当前那次读完就补读（见 loadBody）
-let pendingPart: BodyPart | undefined;
 
 const currentBody = computed(() => bodies.value[bodyPart.value]);
 // 页数至少 1：空结果也要显示「第 1 / 1 页」，不然页码区会出现 0 页。
@@ -514,6 +519,14 @@ async function runDelete() {
 }
 
 
+function rowForRid(rid: string): HTMLElement | null {
+  const rows = listEl.value?.querySelectorAll<HTMLElement>('[data-rid]');
+  for (const row of rows ?? []) {
+    if (row.dataset.rid === rid) return row;
+  }
+  return null;
+}
+
 // 键盘移动选中行：几万条的库里只靠鼠标点太慢。↑/↓ 逐行、PgUp/PgDn 十行、Home/End 到两端
 //（WxAPI 与云函数两页只有 ↑/↓，这里补上大跨度移动；data-rid 是同一套行身份）。
 function selectByOffset(offset: number) {
@@ -523,20 +536,24 @@ function selectByOffset(offset: number) {
   const index = current === -1
     ? (offset > 0 ? 0 : list.length - 1)
     : Math.min(Math.max(current + offset, 0), list.length - 1);
+  const targetId = list[index].id;
   select(list[index]);
   void nextTick(() => {
-    listEl.value?.querySelector<HTMLElement>(`[data-rid="${list[index].id}"]`)
-      ?.scrollIntoView?.({ block: 'nearest' });
+    const row = rowForRid(targetId);
+    row?.focus?.({ preventScroll: true });
+    row?.scrollIntoView?.({ block: 'nearest' });
   });
 }
 
 function selectEdge(which: 'first' | 'last') {
   const list = items.value;
   if (!list.length) return;
-  select(which === 'first' ? list[0] : list[list.length - 1]);
+  const target = which === 'first' ? list[0] : list[list.length - 1];
+  select(target);
   void nextTick(() => {
-    listEl.value?.querySelector<HTMLElement>(`[data-rid="${list[which === 'first' ? 0 : list.length - 1].id}"]`)
-      ?.scrollIntoView?.({ block: 'nearest' });
+    const row = rowForRid(target.id);
+    row?.focus?.({ preventScroll: true });
+    row?.scrollIntoView?.({ block: 'nearest' });
   });
 }
 
@@ -608,12 +625,13 @@ async function loadBody(part: BodyPart) {
     pendingPart = part;
     return;
   }
+  const seq = ++bodyReqSeq;
   bodyLoading.value = true;
   bodyError.value = '';
   let refetchPart: BodyPart | undefined;
   try {
     const decoded = decodeBody(await backend.call('traffic.getBody', { id: target.id, part }));
-    if (disposed) return;
+    if (disposed || seq !== bodyReqSeq) return;
     // 响应回来时用户可能已经换了记录：这一份正文属于上一条，丢掉。
     if (selected.value?.id !== target.id) return;
     bodies.value = { ...bodies.value, [part]: buildBodyView(decoded) };
@@ -622,9 +640,9 @@ async function loadBody(part: BodyPart) {
     // 所以这最多多发一次请求，不会自旋。
     if (!isSettled(target) && isSettled(selected.value)) refetchPart = part;
   } catch (reason) {
-    if (!disposed) bodyError.value = messageOf(reason);
+    if (!disposed && seq === bodyReqSeq && selected.value?.id === target.id) bodyError.value = messageOf(reason);
   } finally {
-    if (!disposed) {
+    if (!disposed && seq === bodyReqSeq) {
       bodyLoading.value = false;
       // 两种待读来源合一：落定后要重取的那一侧，或在飞期间被挡下的那一侧（先到先读）。
       const next = refetchPart ?? pendingPart;
@@ -649,6 +667,15 @@ function moveTab(step: number) {
   void loadBody(next.key).then(() => nextTick(() => {
     tabListEl.value?.querySelector<HTMLElement>(`[data-testid="${next.testId}"]`)?.focus();
   }));
+}
+
+async function refreshAppIds() {
+  try {
+    const next = await backend.call<AppIDStat[]>('traffic.appids');
+    if (!disposed && Array.isArray(next)) appIdOptions.value = next;
+  } catch {
+    // 拿不到小程序列表就只保留手输 AppID
+  }
 }
 
 async function refreshStats() {
@@ -695,7 +722,7 @@ async function refreshCurrentPage() {
       flushPendingLoad();
     }
   }
-  await refreshStats();
+  await Promise.all([refreshStats(), refreshAppIds()]);
 }
 
 function onTrafficAvailable() {
@@ -783,13 +810,7 @@ onMounted(() => {
   if (typeof preset === 'string' && preset.trim()) keyword.value = preset.trim();
   void load(1, true);
   void refreshStats();
-  void backend
-    .call<AppIDStat[]>('traffic.appids')
-    .then((stats) => {
-      if (disposed) return;
-      appIdOptions.value = Array.isArray(stats) ? stats : [];
-    })
-    .catch(() => { /* 拿不到小程序列表就只保留手输 AppID */ });
+  void refreshAppIds();
   stopAvailableEvents = backend.on('traffic:available', onTrafficAvailable);
 });
 

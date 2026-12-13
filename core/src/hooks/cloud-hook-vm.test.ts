@@ -73,6 +73,7 @@ type CallOptions = {
   data?: unknown;
   success?: (result: unknown) => void;
   fail?: (error: unknown) => void;
+  complete?: (result: unknown) => void;
   __fail?: boolean;
   __defer?: boolean;
   // Answer through the success callback only when the test releases it, and
@@ -200,8 +201,14 @@ function createHarness(options: { bridge?: TestBridge; directHook?: boolean; app
         });
       }
       if (options.__fail || options.name === "boom") {
+        if (!options.success && !options.fail && !options.complete) {
+          return Promise.reject(platformError("cloud.callFunction:fail"));
+        }
         options.fail?.({ errMsg: "cloud.callFunction:fail" });
         return undefined;
+      }
+      if (!options.success && !options.fail && !options.complete) {
+        return Promise.resolve({ result: { ok: true }, requestID: "rid-1" });
       }
       options.success?.({ result: { ok: true }, requestID: "rid-1" });
       return undefined;
@@ -277,11 +284,13 @@ describe("hooks/cloud.js capture pipeline", () => {
     expect(page.records[0].record.data).toEqual({ name: "hello", data: { a: 1 } });
   });
 
-  it("settles calls that pass no callbacks", () => {
+  it("settles calls that pass no callbacks and preserves the returned Promise", async () => {
     const { audit, cloud } = harness();
     audit.install();
 
-    cloud.callFunction({ name: "noCallbacks", data: {} });
+    const promise = cloud.callFunction({ name: "noCallbacks", data: {} });
+    expect(promise).toBeInstanceOf(Promise);
+    await expect(promise).resolves.toMatchObject({ result: { ok: true } });
 
     const page = audit.drain(0, 10);
     expect(page.records).toHaveLength(1);
@@ -1046,5 +1055,161 @@ describe("hooks/cloud.js drop accounting", () => {
     expect(second.droppedUpdates).toBe(overflow);
     expect(second.records.map((entry) => entry.seq)).toEqual([overflow + 3, overflow + 4]);
     expect(second.updates.map((entry) => entry.seq)).toEqual([overflow + 1, overflow + 2]);
+  });
+});
+
+describe("hooks/cloud.js Cloud constructor and chained Query/Aggregate", () => {
+  it("preserves ES6 class new wx.cloud.Cloud() and captures multi-env calls plus chained Query/Aggregate", async () => {
+    const makeImmutableQuery = (cond: Record<string, unknown> = {}) => ({
+      where: (w: Record<string, unknown>) => makeImmutableQuery({ ...cond, w }),
+      orderBy: (field: string, dir: string) => makeImmutableQuery({ ...cond, order: `${field}:${dir}` }),
+      limit: (n: number) => makeImmutableQuery({ ...cond, limit: n }),
+      skip: (n: number) => makeImmutableQuery({ ...cond, skip: n }),
+      field: (f: Record<string, unknown>) => makeImmutableQuery({ ...cond, field: f }),
+      get: () => Promise.resolve({ data: [{ ok: true, cond }] }),
+    });
+    const makeImmutableAgg = (stages: string[] = []) => ({
+      match: () => makeImmutableAgg([...stages, "match"]),
+      group: () => makeImmutableAgg([...stages, "group"]),
+      end: () => Promise.resolve({ list: stages }),
+    });
+
+    class CloudInstance {
+      readonly resourceAppid: string;
+      constructor(opts?: { resourceAppid?: string }) {
+        this.resourceAppid = opts?.resourceAppid ?? "wx-sub";
+      }
+      callFunction(opts: { name: string }) {
+        return Promise.resolve({ result: { fn: opts.name, env: this.resourceAppid } });
+      }
+      database() {
+        return {
+          collection: (collectionName: string) => ({
+            collectionName,
+            ...makeImmutableQuery(),
+            aggregate: () => makeImmutableAgg(),
+          }),
+        };
+      }
+    }
+
+    const rootCloud = {
+      Cloud: CloudInstance,
+      callFunction: (opts: { name: string }) => Promise.resolve({ result: { fn: opts.name } }),
+      database: () => ({
+        collection: (collectionName: string) => ({
+          collectionName,
+          ...makeImmutableQuery(),
+          aggregate: () => makeImmutableAgg(),
+        }),
+      }),
+    };
+
+    const sandbox: Record<string, unknown> = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+      wx: {
+        cloud: rootCloud,
+        getAccountInfoSync: () => ({ miniProgram: { appId: "wx-main" } }),
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    const ctx = createContext(sandbox);
+    runInContext(hookSource, ctx);
+
+    const audit = sandbox.cloudAudit as CloudAudit;
+    expect(audit.install().ok).toBe(true);
+
+    // Must not throw "Class constructor CloudInstance cannot be invoked without 'new'"
+    const subCloud = new rootCloud.Cloud({ resourceAppid: "wx-cross" });
+    await subCloud.callFunction({ name: "crossFn" });
+    await subCloud.database().collection("orders").where({ a: 1 }).orderBy("ts", "desc").limit(5).get();
+    await rootCloud.database().collection("stats").aggregate().match().group().end();
+
+    const page = audit.drain(0, 20);
+    expect(page.records).toHaveLength(3);
+    expect(page.records[0].record).toMatchObject({ type: "function", name: "crossFn", appId: "wx-cross" });
+    expect(page.records[1].record).toMatchObject({
+      type: "db.where.get",
+      name: "orders",
+      appId: "wx-cross",
+      data: { where: { a: 1 }, orderBy: ["ts", "desc"], limit: 5 },
+    });
+    expect(page.records[2].record).toMatchObject({
+      type: "db.aggregate",
+      name: "stats",
+      appId: "wx-main",
+    });
+
+    audit.uninstallHook();
+    expect(rootCloud.Cloud).toBe(CloudInstance);
+  });
+
+  it("supports mutable query builders, falsy/void manual callFunction results, and ignores plain wx.uploadFile in static scans", async () => {
+    const mutableState: Record<string, unknown> = {};
+    const mutableCol = {
+      where(cond: Record<string, unknown>) {
+        mutableState.where = cond;
+        return this;
+      },
+      limit(n: number) {
+        mutableState.limit = n;
+        return this;
+      },
+      get() {
+        return Promise.resolve({ data: [{ ...mutableState }] });
+      },
+    };
+    const rootCloud = {
+      callFunction: (opts: { name: string; success?: (res: unknown) => void }) => {
+        if (opts.name === "returnZero") opts.success?.({ result: 0, errMsg: "cloud.callFunction:ok" });
+        else if (opts.name === "returnVoid") opts.success?.({ result: undefined, errMsg: "cloud.callFunction:ok" });
+        return undefined;
+      },
+      database: () => ({
+        collection: () => mutableCol,
+      }),
+    };
+    const sandbox: Record<string, unknown> = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+      __wxAppCode__: {
+        "page.js": "function run(){ wx.uploadFile({ url: 'https://example.com' }); wx.cloud.callFunction({ data: { uid: 1 }, name: 'reordered' }); }",
+      },
+      wx: {
+        cloud: rootCloud,
+        getAccountInfoSync: () => ({ miniProgram: { appId: "wx-mut" } }),
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    const ctx = createContext(sandbox);
+    runInContext(hookSource, ctx);
+
+    const audit = sandbox.cloudAudit as CloudAudit;
+    expect(audit.install().ok).toBe(true);
+
+    await rootCloud.database().collection().where({ status: "open" }).limit(3).get();
+    const drained = audit.drain(0, 10);
+    expect(drained.records).toHaveLength(1);
+    expect(drained.records[0].record).toMatchObject({
+      type: "db.where.get",
+      data: { where: { status: "open" }, limit: 3 },
+    });
+
+    await expect(audit.callFunction("returnZero", {})).resolves.toEqual({ ok: true, status: "success", result: 0 });
+    await expect(audit.callFunction("returnVoid", {})).resolves.toEqual({ ok: true, status: "success", result: null });
+
+    const scanned = audit.scanCloudFunctions() as Array<Record<string, unknown>>;
+    expect(scanned).toEqual([
+      { name: "reordered", type: "function", appId: "wx-mut", params: ["uid"], count: 1 },
+    ]);
   });
 });

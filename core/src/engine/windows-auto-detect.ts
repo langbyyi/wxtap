@@ -4,6 +4,11 @@ export type DetectedWindowsOffsets = {
   sceneOffsets: number[];
 };
 
+/** Earliest Windows WMPF build whose flue.dll uses the six-pointer SceneOffsets
+ * chain `[64, 1536, 8, 1472, 16, 456]` emitted by `autodetect/win.js`. Older
+ * builds use incompatible struct offsets and require a static address table. */
+export const MIN_AUTODETECT_BUILD = 25459;
+
 /** First WeChat build known to use the newer launch-config layout (it needs
  * CastToJson plus MiniAppConfigStructOffsets instead of six SceneOffsets).
  * The detector below recovers the older layout only — it does no disassembly —

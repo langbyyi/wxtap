@@ -46,14 +46,14 @@ func auditToolDefs() []toolDef {
 				"kind": str, "host": str, "query": str,
 				"offset": integer, "limit": integer,
 			})},
-		{Name: "asset_export", Description: "导出资产清单文本：format 取 nuclei（api/ws 的 URL 行，给 `nuclei -l`）/httpx（scheme://host 行，给 `httpx -l`）/json/txt/csv，kind/host 可先筛再导。直接回传 {ok,content}，内容超过 64KB 截断并如实标注 truncated:true 与 totalBytes；不弹保存对话框，落盘导出走 GUI 的 assets.export",
+		{Name: "asset_export", Description: "导出资产清单文本：format 取 nuclei（api/ws 的 URL 行，给 `nuclei -l`）/httpx（scheme://host 行，给 `httpx -l`）/json/txt/csv，kind/host/query 可先筛再导。直接回传 {ok,content}，内容超过 64KB 截断并如实标注 truncated:true 与 totalBytes；不弹保存对话框，落盘导出走 GUI 的 assets.export",
 			InputSchema: schema(map[string]any{
 				"format": map[string]any{"type": "string", "enum": []string{"nuclei", "httpx", "json", "txt", "csv"}},
-				"kind":   str, "host": str,
+				"kind":   str, "host": str, "query": str,
 			}, "format")},
-		{Name: "traffic_curl", Description: "把一条已捕获流量记录渲染成 curl 命令行：bash（单引号转义，*nix）与 cmd（双引号转义，Windows）两个等价形式，-k 与重放客户端的「不校验 TLS」立场一致；头保持捕获时的原始大小写，体走 --data-raw。敏感头的值与体里的身份证/手机号默认打码（redact:false 出原值）。在最近 500 条记录里按 id 查找（更早的记录取不到），找不到回 {ok:false,error:\"记录不存在\"}",
+		{Name: "traffic_curl", Description: "把一条已捕获流量记录渲染成 curl 命令行：bash（单引号转义，*nix）与 cmd（双引号转义，Windows）两个等价形式，-k 与重放客户端的「不校验 TLS」立场一致；头保持捕获时的原始大小写，体走 --data-raw。敏感头的值与体里的身份证/手机号默认打码（redact:false 出原值）。按记录 id 查找，找不到回 {ok:false,error:\"记录不存在\"}",
 			InputSchema: schema(map[string]any{"id": str, "redact": boolean}, "id")},
-		{Name: "traffic_replay", Description: "重放一条已捕获的流量记录：以捕获时的原始方法、URL 与头对真实后端再发一次（走 GUI 设置里的 replayUpstreamProxy，不校验 TLS），响应体 ≤4KB 直接返回、超出截断并带 truncated:true——实际发出的请求保持捕获原文，回给 agent 的响应体默认打码（redact:false 出原值）。与 wxapi_replay 的分工：那个在页内以小程序自身环境重放 wx 调用，这个在 WxTap 进程内按捕获原文重放 HTTP，适合验证「服务端认不认这份头」。在最近 500 条记录里按 id 查找，找不到回 {ok:false,error:\"记录不存在\"}。会向真实服务端发请求——只对被授权测试的环境使用",
+		{Name: "traffic_replay", Description: "重放一条已捕获的流量记录：以捕获时的原始方法、URL 与头对真实后端再发一次（走 GUI 设置里的 replayUpstreamProxy，不校验 TLS），响应体 ≤4KB 直接返回、超出截断并带 truncated:true——实际发出的请求保持捕获原文，回给 agent 的响应体默认打码（redact:false 出原值）。与 wxapi_replay 的分工：那个在页内以小程序自身环境重放 wx 调用，这个在 WxTap 进程内按捕获原文重放 HTTP，适合验证「服务端认不认这份头」。按记录 id 查找，找不到回 {ok:false,error:\"记录不存在\"}。会向真实服务端发请求——只对被授权测试的环境使用",
 			InputSchema: schema(map[string]any{"id": str, "redact": boolean}, "id")},
 	}
 }
@@ -68,11 +68,16 @@ func (s *Server) callAuditTool(ctx context.Context, name string, raw json.RawMes
 	}
 	switch name {
 	case "asset_scan":
+		if dir, _ := provided["dir"].(string); dir != "" && s.deps.AllowedCodeRoot != "" {
+			if err := s.ensureWithinCodeRoot(dir); err != nil {
+				return nil, err
+			}
+		}
 		return s.appCall(ctx, "assets.scan", whitelist(provided, "dir", "appid", "includeTraffic", "cloudFns"))
 	case "asset_list":
 		return s.appCall(ctx, "assets.list", whitelist(provided, "kind", "host", "query", "offset", "limit"))
 	case "asset_export":
-		args := whitelist(provided, "format", "kind", "host")
+		args := whitelist(provided, "format", "kind", "host", "query")
 		if _, ok := args["format"]; !ok {
 			return nil, fmt.Errorf("missing required argument \"format\"")
 		}

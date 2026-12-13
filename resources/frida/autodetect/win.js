@@ -25,6 +25,7 @@
   var taskTotal = 0;
   var taskDone = 0;
   var maxScanBytes = 8 * 1024 * 1024;
+  var scanOverlapBytes = 64;
 
   var module = null;
   var sections = null;
@@ -64,15 +65,23 @@
   var enqueueScan = function (region, pattern, onHit) {
     var address = region.address;
     var remaining = region.size;
+    var seen = {};
     while (remaining > 0) {
-      var size = Math.min(remaining, maxScanBytes);
+      var step = Math.min(remaining, maxScanBytes);
+      var size = Math.min(remaining, step + scanOverlapBytes);
       (function (chunkAddress, chunkSize) {
         queue.push(function () {
-          scan({ address: chunkAddress, size: chunkSize }, pattern).forEach(onHit);
+          scan({ address: chunkAddress, size: chunkSize }, pattern).forEach(function (hit) {
+            var key = hit.toString();
+            if (!seen[key]) {
+              seen[key] = true;
+              onHit(hit);
+            }
+          });
         });
       })(address, size);
-      address = address.add(size);
-      remaining -= size;
+      address = address.add(step);
+      remaining -= step;
     }
   };
 
@@ -234,6 +243,10 @@
     }
     if (candidates === null || candidates.length === 0) {
       fail("no CDPFilter candidates from the SendToClientFilter referrer");
+      return;
+    }
+    if (candidates.length > 16) {
+      fail("too many CDPFilter candidates (" + candidates.length + ") from the SendToClientFilter referrer");
       return;
     }
     // New WMPF builds use this stable six-hop layout. The Node side validates

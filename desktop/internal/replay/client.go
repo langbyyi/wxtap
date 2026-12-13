@@ -1,6 +1,8 @@
 package replay
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -70,6 +72,16 @@ func NewClient(upstreamProxy string, timeout time.Duration, maxBody int) (*Clien
 	}, nil
 }
 
+// Close releases idle keep-alive connections held by this client's transport.
+func (c *Client) Close() {
+	if c == nil || c.http == nil {
+		return
+	}
+	if tr, ok := c.http.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
 // Send transmits one target and always returns a Result: transport failures
 // land in Err with the timing still filled in, and a body longer than
 // maxBody is truncated with Truncated set. A Host entry in Headers overrides
@@ -105,8 +117,24 @@ func (c *Client) Send(ctx context.Context, t Target) (result Result) {
 		result.Err = "read response body: " + err.Error()
 		return result
 	}
-	if len(body) > c.maxBody {
-		body = body[:c.maxBody]
+	rawTruncated := len(body) > c.maxBody
+	// Captured headers often include Accept-Encoding: gzip, which disables
+	// net/http's automatic decompression. Inflate gzip responses within maxBody
+	// so JSON classification and display see plaintext instead of binary bytes.
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") &&
+		len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+		if gz, gzErr := gzip.NewReader(bytes.NewReader(body)); gzErr == nil {
+			inflated, readErr := io.ReadAll(io.LimitReader(gz, int64(c.maxBody)+1))
+			_ = gz.Close()
+			if readErr == nil || len(inflated) > 0 {
+				body = inflated
+			}
+		}
+	}
+	if len(body) > c.maxBody || rawTruncated {
+		if len(body) > c.maxBody {
+			body = body[:c.maxBody]
+		}
 		result.Truncated = true
 	}
 	result.Body = body

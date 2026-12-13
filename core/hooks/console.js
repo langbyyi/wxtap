@@ -128,13 +128,23 @@
   function getAppId() {
     if (hookState.appId) return hookState.appId;
     var candidates = [window];
-    try { if (window.parent && window.parent !== window) candidates.push(window.parent); } catch (e) {}
+    var roots = [window];
+    try { if (window.parent && window.parent !== window) { candidates.push(window.parent); roots.push(window.parent); } } catch (e) {}
+    for (var r = 0; r < roots.length; r++) {
+      try {
+        var frames = roots[r].frames;
+        if (!frames) continue;
+        for (var fi = 0; fi < frames.length; fi++) {
+          try { if (frames[fi]) candidates.push(frames[fi]); } catch (e) {}
+        }
+      } catch (e) {}
+    }
     for (var i = 0; i < candidates.length; i++) {
       try {
         var source = candidates[i];
         var cfg = source.__wxConfig || {};
         var ai = cfg.accountInfo || {};
-        var id = (ai.appAccount && ai.appAccount.appId) || ai.appId || cfg.appid || '';
+        var id = (ai.appAccount && ai.appAccount.appId) || ai.appId || cfg.appId || cfg.appid || '';
         if (id) { hookState.appId = id; return id; }
         var info = source.wx && source.wx.getAccountInfoSync && source.wx.getAccountInfoSync();
         var mp = info && info.miniProgram;
@@ -254,10 +264,12 @@
 
   function makeReplacement(target, level, original) {
     return function() {
-      try {
-        // 先记录再调用原始方法：原始方法抛错时日志仍然留得下来。
-        record(level, formatArgs(arguments).join(' '));
-      } catch (e) {}
+      if (hookState.enabled) {
+        try {
+          // 先记录再调用原始方法：原始方法抛错时日志仍然留得下来。
+          record(level, formatArgs(arguments).join(' '));
+        } catch (e) {}
+      }
       return original.apply(target, arguments);
     };
   }
@@ -325,14 +337,16 @@
     try {
       var previous = scope.onerror;
       scope.onerror = function(message, source, line, column, error) {
-        try {
-          record('error', truncate(String(message)), {
-            source: String(source || ''),
-            line: line === undefined ? '' : String(line),
-            column: column === undefined ? '' : String(column),
-            stack: error && error.stack ? truncate(String(error.stack)) : ''
-          });
-        } catch (e) {}
+        if (hookState.enabled) {
+          try {
+            record('error', truncate(String(message)), {
+              source: String(source || ''),
+              line: line === undefined ? '' : String(line),
+              column: column === undefined ? '' : String(column),
+              stack: error && error.stack ? truncate(String(error.stack)) : ''
+            });
+          } catch (e) {}
+        }
         if (typeof previous === 'function') return previous.apply(scope, arguments);
         return false;
       };
@@ -341,6 +355,7 @@
     try {
       if (scope.addEventListener) {
         scope.addEventListener('unhandledrejection', function(event) {
+          if (!hookState.enabled) return;
           try {
             var reason = event && event.reason;
             var text = reason && reason.stack ? String(reason.stack) : formatArg(reason);
@@ -360,19 +375,21 @@
     for (var i = 0; i < consoles.length; i++) {
       hookConsole(consoles[i]);
     }
-    if (!hookState.errorHooked) {
-      hookState.errorHooked = true;
-      hookState.errorsHooked = hookErrors(window);
-      var sources = [window];
-      try { if (window.parent && window.parent !== window) sources.push(window.parent); } catch (e) {}
-      for (var s = 0; s < sources.length; s++) {
-        try {
-          var frames = sources[s].frames || [];
-          for (var f = 0; f < frames.length; f++) {
-            try { if (frames[f] !== window && hookErrors(frames[f])) hookState.errorsHooked = true; } catch (e) {}
-          }
-        } catch (e) {}
-      }
+    var hookScopeErrors = function(scope) {
+      if (!scope || scope.__wxTapErrorsHooked) return;
+      try { scope.__wxTapErrorsHooked = true; } catch (e) {}
+      if (hookErrors(scope)) hookState.errorsHooked = true;
+    };
+    hookScopeErrors(window);
+    var sources = [window];
+    try { if (window.parent && window.parent !== window) sources.push(window.parent); } catch (e) {}
+    for (var s = 0; s < sources.length; s++) {
+      try {
+        var frames = sources[s].frames || [];
+        for (var f = 0; f < frames.length; f++) {
+          try { if (frames[f] !== window) hookScopeErrors(frames[f]); } catch (e) {}
+        }
+      } catch (e) {}
     }
     // ok 反映“console.* 是否真的包上了”：页面里没有可包装的 console 时不能报
     // 成功，否则界面会显示「捕获中」却永远零记录。unwrappable 说明有几层被页面

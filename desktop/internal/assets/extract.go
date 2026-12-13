@@ -205,6 +205,9 @@ func (d *draft) addQueryKeys(keys []string) {
 func (d *draft) merge(o *draft) {
 	d.addHits(o.hits)
 	d.trafficSeen = d.trafficSeen || o.trafficSeen
+	if !strings.Contains(d.display, "?") && strings.Contains(o.display, "?") {
+		d.display = o.display
+	}
 	for _, s := range o.sources {
 		d.addSource(s)
 	}
@@ -436,6 +439,24 @@ func ExtractFromRecords(records []traffic.Record) []Asset {
 }
 
 func draftFromRecord(rec *traffic.Record) *draft {
+	if strings.TrimSpace(rec.URL) == "" {
+		name := strings.TrimSpace(rec.Name)
+		if name != "" && (rec.APIType == "function" || (rec.APIType == "cloud" && name != "callContainer")) {
+			p := parsedURL{
+				scheme:  "cloudfunction",
+				host:    "cloud",
+				path:    name,
+				display: "cloudfunction://" + name,
+			}
+			d := newDraft(KindCloud, "*", p)
+			d.addHits(1)
+			d.trafficSeen = true
+			d.addSource(Source{Type: "traffic", Ref: rec.ID})
+			d.observe(rec.CapturedAt)
+			return d
+		}
+		return nil
+	}
 	p, ok := parseObservedURL(rec.URL)
 	if !ok {
 		return nil

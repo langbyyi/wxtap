@@ -356,7 +356,7 @@ describe("CoreApp hook dispatch by name", () => {
     await expect(pending).resolves.toEqual({ ok: true, totalHooked: 1 });
   });
 
-  it("runs cloud.scan through the injected cloud audit scanner", async () => {
+  it("runs cloud.scan through the injected cloud audit scanner without installing runtime hooks", async () => {
     const bridge = new CdpBridge();
     const app = new CoreApp(new Engine(onlineRuntime()), () => bridge, async (name) => `/*script:${name}*/`);
     const fake = connectFakeMiniapp(bridge);
@@ -367,10 +367,6 @@ describe("CoreApp hook dispatch by name", () => {
     fake.respond({ result: { type: "undefined" } });
 
     await vi.waitFor(() => expect(fake.sent.length).toBe(2));
-    expect(lastExpression(fake)).toBe("JSON.stringify(window.cloudAudit.install())");
-    fake.respond({ result: { type: "string", value: JSON.stringify({ ok: true }) } });
-
-    await vi.waitFor(() => expect(fake.sent.length).toBe(3));
     expect(lastExpression(fake)).toBe("JSON.stringify(window.cloudAudit.scanCloudFunctions())");
     fake.respond({ result: { type: "string", value: JSON.stringify([{ name: "hello", type: "function", params: ["id"], count: 1 }]) } });
 

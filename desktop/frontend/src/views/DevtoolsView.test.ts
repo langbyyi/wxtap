@@ -409,6 +409,39 @@ describe('DevtoolsView', () => {
     wrapper.unmount();
   });
 
+  it('lets the user re-lock or switch miniapp connections via miniapp.switch', async () => {
+    let lockedId: number | null = null;
+    const wrapper = mountView((method) => {
+      if (method === 'targets.list') {
+        return Promise.resolve({
+          clientId: 2,
+          locked: lockedId === 2,
+          targets: [{ targetId: 'h5-2', type: 'page', url: 'https://example.com/two' }],
+        });
+      }
+      if (method === 'miniapp.list') {
+        return Promise.resolve({ list: [{ id: 2, locked: lockedId === 2, appid: 'wxbbb222', name: '次小程序' }] });
+      }
+      if (method === 'debugger.pausePolicy') {
+        return Promise.resolve({ clientId: lockedId, appid: lockedId ? 'wxbbb222' : '', name: lockedId ? '次小程序' : '', enabled: false, known: Boolean(lockedId), busy: false, error: '' });
+      }
+      if (method === 'miniapp.switch') {
+        lockedId = 2;
+        return Promise.resolve({ ok: true });
+      }
+      return Promise.resolve({});
+    });
+    useEngineStore().status.miniapp = true;
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="pause-target"]').text()).toBe('未锁定');
+    await wrapper.get('[data-testid="lock-peer-2"]').trigger('click');
+    await flushPromises();
+    expect(call).toHaveBeenCalledWith('miniapp.switch', { id: 2 });
+    expect(wrapper.get('[data-testid="pause-target"]').text()).toContain('次小程序');
+    wrapper.unmount();
+  });
+
   it('shows failures as unknown rather than claiming skip mode is enabled', async () => {
     const wrapper = mountView((method) => {
       if (method === 'debugger.pausePolicy') return Promise.resolve({ clientId: 7, appid: 'wxaaa111', name: '', enabled: false, known: true, busy: false, error: '' });

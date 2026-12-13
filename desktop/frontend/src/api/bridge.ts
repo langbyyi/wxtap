@@ -37,6 +37,7 @@ declare global {
     go?: WailsHost;
     runtime?: WailsRuntime;
     __onBackendEvent?: (name: string, payload: unknown) => void;
+    __wxtapWailsEventsBound?: boolean;
   }
 }
 
@@ -127,7 +128,10 @@ const supportedMethods = new Set([
   'mcp.start',
   'mcp.status',
   'mcp.stop',
+  'miniapp.getLock',
   'miniapp.list',
+  'miniapp.setLock',
+  'miniapp.switch',
   'navigator.autoVisit',
   'navigator.autoVisitState',
   'navigator.disableRedirectGuard',
@@ -487,6 +491,7 @@ async function browserMock<T>(method: string, params?: Record<string, unknown>):
   // 浏览器预览没有引擎：捕获统计按「已运行」返回，否则页面会把开启捕获判成失败。
   if (method === 'wxapi.stats') return { running: true, pending: 0, dropped: 0, ack: 0, updateAck: 0 } as T;
   if (method === 'cloud.stats') return { running: true, pending: 0, dropped: 0, ack: 0, updateAck: 0 } as T;
+  if (method === 'cloudapi.status') return { running: false, port: 27182 } as T;
 
   // 代码浏览：一个假想产物足够撑起目录、高亮与命中定位的预览。
   if (method === 'code.projects') {
@@ -536,9 +541,11 @@ export function createBackendBridge(): BackendBridge {
       }
     };
 
-    // Inside the Wails webview, pipe runtime events into the dispatcher.
+    // Inside the Wails webview, pipe runtime events into the dispatcher once
+    // (window.__onBackendEvent always points to the active bridge instance).
     const wailsRuntime = window.runtime;
-    if (wailsRuntime?.EventsOn) {
+    if (wailsRuntime?.EventsOn && !window.__wxtapWailsEventsBound) {
+      window.__wxtapWailsEventsBound = true;
       for (const eventName of supportedEvents) {
         wailsRuntime.EventsOn(eventName, (payload?: unknown) => {
           window.__onBackendEvent?.(eventName, payload);

@@ -9,9 +9,21 @@ type EngineStatus = {
   frida: boolean;
   miniapp: boolean;
   devtools: boolean;
+  generation?: number;
   wechatRunning?: boolean;
   appInfo?: { appid?: string; name?: string; icon?: string } | null;
 };
+
+function normalizeEngineStatus(next: Partial<EngineStatus> | null | undefined, wechatRunning?: boolean): EngineStatus {
+  return {
+    frida: Boolean(next?.frida),
+    miniapp: Boolean(next?.miniapp),
+    devtools: Boolean(next?.devtools),
+    ...(typeof next?.generation === 'number' ? { generation: next.generation } : {}),
+    ...(next?.appInfo !== undefined ? { appInfo: next.appInfo } : {}),
+    wechatRunning,
+  };
+}
 
 type EngineConfig = {
   cdp_port?: string | number;
@@ -53,7 +65,13 @@ function pruneFinishedTasks(tasks: Record<string, TaskState>) {
     .forEach((task) => { delete tasks[task.id]; });
 }
 
-type LogBuffer = { pending: LogEntry[]; seq: number; seeded: boolean; timer?: ReturnType<typeof setTimeout> };
+type LogBuffer = {
+  pending: LogEntry[];
+  seq: number;
+  seeded: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  flush?: () => void;
+};
 const logBuffers = new WeakMap<object, LogBuffer>();
 // The vConsole toggle answers asynchronously through vconsole_result; this
 // timer is the fallback for a result that never arrives (the engine can die
@@ -135,7 +153,13 @@ export const useEngineStore = defineStore('engine', {
         }
         this.logs = next;
       };
+      buffer.flush = flushLogs;
       backend.on<EngineStatus>('status', (next) => {
+        // 引擎下线（Core 崩溃或外部 engine_stop）：后端已同步停掉审计 feeder，前端捕获开关同步复位。
+        if (!next.frida) {
+          this.wxapiCapturing = false;
+          this.cloudCapturing = false;
+        }
         // 小程序断开意味着页面 realm 没了：vConsole 的已知状态随之失效。
         if (this.status.miniapp && !next.miniapp) {
           clearVConsoleTimer(this);
@@ -144,7 +168,7 @@ export const useEngineStore = defineStore('engine', {
           // 上一次操作的失败提示同样过期了，留着会和「状态未知」自相矛盾。
           this.vconsoleError = '';
         }
-        this.status = { ...next, wechatRunning: this.status.wechatRunning };
+        this.status = normalizeEngineStatus(next, this.status.wechatRunning);
       });
       backend.on<TaskState>('task', (task) => {
         this.tasks[task.id] = task;
@@ -215,6 +239,9 @@ export const useEngineStore = defineStore('engine', {
         // 回放失败不阻塞实时流。
       } finally {
         buffer.seeded = true;
+        if (buffer.pending.length && !buffer.timer && buffer.flush) {
+          buffer.timer = setTimeout(buffer.flush, 0);
+        }
       }
     },
 
@@ -321,7 +348,7 @@ export const useEngineStore = defineStore('engine', {
         const cdpPort = config.cdp_port === undefined ? DEFAULT_CDP_PORT : normalizeCdpPort(config.cdp_port);
         const status = await backend.call<EngineStatus>('engine.status');
         this.cdpPort = cdpPort;
-        this.status = { ...status, wechatRunning: this.status.wechatRunning };
+        this.status = normalizeEngineStatus(status, this.status.wechatRunning);
       } catch (error) {
         this.error = messageOf(error);
         this.errorRetryable = retryableOf(error);
@@ -333,7 +360,7 @@ export const useEngineStore = defineStore('engine', {
       try {
         this.error = '';
         const status = await backend.call<EngineStatus>('engine.status');
-        this.status = { ...status, wechatRunning: this.status.wechatRunning };
+        this.status = normalizeEngineStatus(status, this.status.wechatRunning);
       } catch (error) {
         this.error = messageOf(error);
       }
@@ -396,7 +423,7 @@ export const useEngineStore = defineStore('engine', {
         } catch (error) {
           this.error = `引擎已启动，端口未能写入配置：${messageOf(error)}`;
         }
-        this.status = { ...await backend.call<EngineStatus>('engine.status'), wechatRunning: this.status.wechatRunning };
+        this.status = normalizeEngineStatus(await backend.call<EngineStatus>('engine.status'), this.status.wechatRunning);
       } catch (error) {
         this.error = messageOf(error);
         this.errorRetryable = retryableOf(error);
