@@ -218,13 +218,19 @@ func shapeScanPayload(dir string, scan ScanResult) map[string]any {
 	}
 	// scan_dir 与 miniapp_scan_sensitive 各自历史字段（total_size/summary 与
 	// scan_path/result）的并集：两个工具的结果消费方都不破坏。
-	return map[string]any{
+	payload := map[string]any{
 		"scan_path": dir, "files_scanned": scan.FilesScanned,
 		"total_size": scan.TotalSize, "summary": scan.Summary,
 		"findings": findings, "total_findings": total, "truncated": truncated,
 		"result":           analysis,
 		"categories_found": mapKeys(scan.Summary),
 	}
+	// 覆盖情况与 findings 一起回答「结果可不可信」：0 条命中但有读取失败/
+	// 截断时，agent 不能把空结果当成干净。
+	if coverage, ok := report["coverage"]; ok && coverage != nil {
+		payload["coverage"] = coverage
+	}
+	return payload
 }
 
 // scanWaitDone polls a scan job to completion (success or parked failure) in

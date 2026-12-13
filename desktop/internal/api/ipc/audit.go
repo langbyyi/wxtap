@@ -528,6 +528,10 @@ type TrafficExportHarParams struct {
 // TrafficExportHar renders captured requests as a HAR 1.2 document and saves
 // it next to the user-chosen path. ids empty exports the recent request window;
 // explicit ids look up the requested rows directly by primary key.
+//
+// The saved document is only half the answer: the response also reports what
+// was requested, what landed in the file and why the rest did not. Silent
+// skips are how an export ends up one entry short without anyone noticing.
 func (s *AuditService) TrafficExportHar(ctx context.Context, params TrafficExportHarParams) (map[string]any, error) {
 	if s.repo == nil {
 		return nil, fmt.Errorf("存储初始化失败，流量记录不可用")
@@ -536,19 +540,49 @@ func (s *AuditService) TrafficExportHar(ctx context.Context, params TrafficExpor
 		records []traffic.Record
 		err     error
 	)
+	scope := "recent"
+	requested := 0
+	overflow := 0
 	if len(params.IDs) == 0 {
 		records, err = s.repo.RecentRecordsForAudit(ctx, "", "", traffic.MaxAuditRecords)
+		requested = len(records)
 	} else {
-		records, err = s.repo.GetRecordsByIDs(ctx, params.IDs)
+		scope = "selected"
+		ids := uniqueIDs(params.IDs)
+		requested = len(ids)
+		if len(ids) > traffic.MaxAuditRecords {
+			overflow = len(ids) - traffic.MaxAuditRecords
+			ids = ids[:traffic.MaxAuditRecords]
+		}
+		records, err = s.repo.GetRecordsByIDs(ctx, ids)
 	}
 	if err != nil {
 		return nil, err
 	}
 	entries := []replay.HAREntry{}
+	exported := 0
+	skippedNonHTTP := 0
 	for _, record := range records {
 		if entry, ok := harEntryOfRecord(record); ok {
 			entries = append(entries, entry)
+			exported++
+		} else {
+			skippedNonHTTP++
 		}
+	}
+	skippedMissing := 0
+	if scope == "selected" {
+		found := make(map[string]struct{}, len(records))
+		for _, record := range records {
+			found[record.ID] = struct{}{}
+		}
+		for _, id := range uniqueIDs(params.IDs) {
+			if _, ok := found[id]; !ok {
+				skippedMissing++
+			}
+		}
+		// 超出上限的 id 没进入查询：它们既不在文件里，也不该被算成「不存在」。
+		skippedMissing -= overflow
 	}
 	data := replay.BuildHAR(entries)
 	path, ok, err := s.saveViaDialog("traffic_export.har", "*.har", data)
@@ -558,7 +592,36 @@ func (s *AuditService) TrafficExportHar(ctx context.Context, params TrafficExpor
 	if !ok {
 		return map[string]any{"ok": false, "reason": "用户取消"}, nil
 	}
-	return map[string]any{"ok": true, "path": path}, nil
+	return map[string]any{
+		"ok":               true,
+		"path":             path,
+		"scope":            scope,
+		"requested":        requested,
+		"exported":         exported,
+		"skipped":          skippedMissing + skippedNonHTTP + overflow,
+		"skipped_missing":  skippedMissing,
+		"skipped_non_http": skippedNonHTTP,
+		"skipped_overflow": overflow,
+	}, nil
+}
+
+// uniqueIDs keeps the caller's order, drops blanks and duplicates: the HAR
+// reports "requested" per distinct record, not per repeated id.
+func uniqueIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 // harEntryOfRecord reconstructs one HAR entry from a stored record. The

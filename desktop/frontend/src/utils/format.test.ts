@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedPrettyJson, DETAIL_TEXT_LIMIT, isNoMiniappError, messageOf } from './format';
+import { boundedPrettyJson, DETAIL_TEXT_LIMIT, formatBytes, isNoMiniappError, messageOf } from './format';
 
 describe('boundedPrettyJson', () => {
   it('returns the full pretty text without a truncation marker when under the limit', () => {
@@ -54,5 +54,17 @@ describe('messageOf', () => {
     expect(isNoMiniappError(new Error('core error 1002: core call timed out: navigator.pages'))).toBe(false);
     // 已经翻过的文案不再命中：判据只认原文，否则同一次失败判两次两种结果。
     expect(isNoMiniappError(messageOf('core error 1000: no miniapp connected'))).toBe(false);
+  });
+});
+
+describe('formatBytes', () => {
+  it('uses decimal units so the 2 MB scan cap reads as 2.0 MB', () => {
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(-1)).toBe('0 B');
+    expect(formatBytes(512)).toBe('512 B');
+    expect(formatBytes(1_500)).toBe('1.5 KB');
+    expect(formatBytes(2_000_000)).toBe('2.0 MB');
+    expect(formatBytes(2_500_000)).toBe('2.5 MB');
+    expect(formatBytes(123_456_789)).toBe('123 MB');
   });
 });

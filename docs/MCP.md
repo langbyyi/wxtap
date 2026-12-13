@@ -56,7 +56,7 @@ stdio 模式由 MCP 客户端持有标准输入与输出，收到协议请求才
 | 工具族 | 代表工具（lean） | 说明 |
 | --- | --- | --- |
 | 会话 | `session_start` `session_status` `node_status` `wechat_status` `engine_start` `engine_status` `miniapp_list` `miniapp_switch` `targets_list` `targets_probe` | 单次调用完成引导（前置检查 → engine_start → 选目标 → 开采集，失败按步骤归因；状态感知幂等，同 target 不重切，断线钩子自愈）；手动引导路径的全部工具都在目录内，逐步归因可行；单次调用取得全量状态快照；`targets_probe` 是 H5 创建失败原因的唯一可见出口 |
-| 采集 | `hook_start/stop` `hook_drain`（`waitMs` 长轮询） `traffic_records` `traffic_get_body` `scan_dir` | 采集需显式启动；新启动清一次页内缓冲，`afterSeq:0` 只覆盖本次采集窗口；记录流与落定更新流使用独立游标；单页聚合摘要与截断正文；丢弃计数是结论可信度的前提 |
+| 采集 | `hook_start/stop` `hook_drain`（`waitMs` 长轮询） `traffic_records` `traffic_get_body` `scan_dir` | 采集需显式启动；新启动清一次页内缓冲，`afterSeq:0` 只覆盖本次采集窗口；记录流与落定更新流使用独立游标；单页聚合摘要与截断正文；丢弃计数是结论可信度的前提。`scan_dir` 与 `miniapp_scan_sensitive` 的 `coverage` 给出候选/已分析/忽略/超 2 MB 截断/读取失败与目录访问失败计数及问题清单：0 条命中不等于扫描完整 |
 | UI / 运行时 | `miniapp_screenshot/click/type/navigate` `miniapp_evaluate` `miniapp_call` `miniapp_a11y_tree` `miniapp_console_log` `miniapp_page_stack` `miniapp_list_contexts` `miniapp_get_source` | 不打断运行时的观测与驱动。`navigate` 以调用后的真实页面栈核验（假 ok 回 `ok:false` + `route_observed`，支持 `navigateBack`）；`click` 支持 a11y 树路径（exparser tap）；`type` 对组件输入走组件 input 事件并回值长度；`miniapp_call` 在 appservice 调用小程序自身代码、回包只回形状摘要（令牌不出小程序）；截图回包附路由 / 视口 / DPR |
 | 存储 | `miniapp_get_storage`（`key` / `mode:"keys"` 可选） `miniapp_set_storage` `miniapp_remove_storage`（`all:true` 全量清空） | 授权测试的篡改入口；`mode:"keys"` 只回键名与体长 |
 | 调试器 | `debugger_state` `debugger_control`（pause/resume/step_*） `debugger_breakpoint`（set/remove/list） `debugger_list_scripts` `debugger_inspect`（作用域 / 帧上求值） `cdp_command` | DevTools 暂停会话；`cdp_command` 为受域白名单管控的原始 CDP 通道（响应超 2MB 截断）。暂停期间整个小程序被冻结 |

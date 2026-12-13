@@ -1512,7 +1512,8 @@ func (a *App) registerExtractHandlers(r *ipc.Router) {
 				"output_dir":     a.decompileOutputDir(appID),
 				"findings":       report.Findings,
 				"results":        report.Result,
-				"result":         map[string]any{"files_scanned": report.JSCount, "total_size": report.TotalSize},
+				"coverage":       report.Coverage,
+				"result":         map[string]any{"files_scanned": report.JSCount, "total_size": report.TotalSize, "coverage": report.Coverage},
 			})
 		})
 		return map[string]any{"ok": true, "async": true}, nil

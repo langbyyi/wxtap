@@ -51,7 +51,7 @@ v1.0.4 已实现暂停策略、H5 目标发现、隔离的临时验证与常驻 
 
 建议：单条操作按 ID 精确读取摘要及正文；显式选中导出按受限批次读取 ID；没有选中项时仍保留有界窗口，并显示实际范围。导出响应补充 `exported`、`skipped` 和原因，区分不存在、非 HTTP 记录和不支持的载荷。
 
-落点：`internal/traffic/repository.go`、`internal/api/ipc/audit.go`、`TrafficView.vue`。验收：插入超过 500 条记录后，最旧可见记录仍能生成 cURL；显式选择含无效 ID 时不会静默成功；现有分页和正文按需读取约束保持成立。
+落点：`internal/traffic/repository.go`、`internal/api/ipc/audit.go`、`TrafficView.vue`。验收：插入超过 500 条记录后，最旧可见记录仍能生成 cURL；显式选择含无效 ID 时不会静默成功；现有分页和正文按需读取约束保持成立。实现进展见 §10：单条已按 ID 精确读取，导出会报告请求/写入/跳过条数。
 
 ### 3.2 扫描未命中与扫描不完整难以区分
 
@@ -59,7 +59,7 @@ v1.0.4 已实现暂停策略、H5 目标发现、隔离的临时验证与常驻 
 
 建议：先补覆盖情况，报告成功/跳过/失败文件数、错误与截断文件；明确标识“仅分析前 2 MB”，不要将总磁盘大小解释为已分析字节数。保持现有内存限制；是否改为分块扫描，应在跨块匹配和行列定位测试后另行决定。
 
-落点：`internal/extract/scan.go`、`internal/api/ipc/extractsvc.go`、`components/extract/ExtractFindingsPanel.vue`、MCP 扫描返回结构。验收：空目录、路径不存在、不可读文件、超大 JS 和合法无命中文件分别得到可区分结果；旧客户端字段保持兼容。
+落点：`internal/extract/scan.go`、`internal/api/ipc/extractsvc.go`、`components/extract/ExtractFindingsPanel.vue`、MCP 扫描返回结构。验收：空目录、路径不存在、不可读文件、超大 JS 和合法无命中文件分别得到可区分结果；旧客户端字段保持兼容。实现进展见 §10。
 
 ### 3.3 MCP 有内部契约测试，仍需外部客户端验证
 
@@ -176,3 +176,11 @@ CDP 行为依据官方 [Debugger 协议定义](https://github.com/ChromeDevTools
 - 已知会话释放失败时保留状态，下次验证先重试释放；未确认 attach 不允许叠加新会话，晚到成功回执会触发释放尝试。目标切换后仍允许原连接上的清理回执落定，连接断开会拒绝待执行验证。
 - 本机 Chrome 自有 HTTP 页面真实验证通过：`Target.getTargets` → `Target.attachToTarget` → `Runtime.evaluate` → `Target.detachFromTarget`，读到预期 URL、标题和 `complete`，没有临时会话消息转发。此验证使用内存编译的真实 Core 与 WMPF 编解码、浏览器 CDP 转接；不代表微信 WMPF 版本兼容性已验证。
 - Core 347 项与前端 536 项测试通过，Core lint/类型检查/构建与 bundle RPC 校验、前端类型检查与生产构建校验、Go vet/全包测试/构建通过。真实微信步骤已加入 E2E 清单；常驻 H5 调试窗口及 Network 接入仍未实现。
+
+## 10. 第四批实现：扫描覆盖与导出范围反馈
+
+- 扫描结果新增 `coverage`：候选/已分析/忽略文件数、超限截断数、读取与目录遍历失败数、实际分析字节与候选总字节，以及最多 50 条问题清单（`issues_omitted` 报余量）。目录不存在或传入文件路径直接报错，不再返回“0 文件”的干净结果。
+- GUI 在结果面板与完成状态里展示覆盖摘要；`0 条命中` 与“没扫到”在界面上可区分，截断上限文案取自后端 `file_limit`，不写死 2 MB。
+- MCP `scan_dir` / `miniapp_scan_sensitive` 回包透出同一份 `coverage`，工具描述同步说明“仅分析每个文件前 2 MB”。
+- `traffic.exportHar` 回包补 `requested / exported / skipped / skipped_missing / skipped_non_http / skipped_overflow`；GUI 通知说明写入条数与跳过原因，不再只报保存路径。
+- 验证：Go vet 0 告警，17 个包无缓存测试全 ok，桌面构建通过；前端 `vue-tsc` 0 错误，44 个文件 / 554 项用例全过，生产构建通过。Core 未改动。未执行真实微信 E2E，未重新生成安装包。

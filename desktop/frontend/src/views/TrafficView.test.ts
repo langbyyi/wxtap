@@ -503,9 +503,12 @@ describe('TrafficView', () => {
     expect(wrapper.get('.empty-state').text()).toContain('暂无历史记录');
   });
 
-  it('exports a HAR from the toolbar and reports the saved path, the cancel, and the failure', async () => {
+  it('exports a HAR from the toolbar and reports the saved path and skipped records', async () => {
     pageFor = () => ({ items: [record('rec-1')] });
-    let harFor: (params: Params) => unknown = () => ({ ok: true, path: 'C:/wxtap/session.har' });
+    let harFor: (params: Params) => unknown = () => ({
+      ok: true, path: 'C:/wxtap/session.har', scope: 'recent',
+      requested: 3, exported: 2, skipped: 1, skipped_missing: 0, skipped_non_http: 1, skipped_overflow: 0,
+    });
     call.mockImplementation((method: string, params: Params = {}) => {
       if (method === 'traffic.exportHar') return Promise.resolve(harFor(params));
       if (method === 'traffic.list') return Promise.resolve(paged(params, pageFor(params)));
@@ -519,7 +522,11 @@ describe('TrafficView', () => {
     await exportButton().trigger('click');
     await flushPromises();
     expect(call.mock.calls.filter(([method]) => method === 'traffic.exportHar')).toHaveLength(1);
-    expect(notify).toHaveBeenCalledWith('已导出 C:/wxtap/session.har', 'success');
+    // 写入条数与跳过原因必须一起报：只报路径会让「少导出一条」无从发现。
+    expect(notify).toHaveBeenCalledWith(
+      '已导出 请求 3 条，写入 2 条，跳过 1 条（记录不存在 0、非 HTTP 1、超出上限 0）：C:/wxtap/session.har',
+      'info',
+    );
 
     // 用户取消是回答不是错误：明说取消，不报 error。
     harFor = () => ({ ok: false, reason: '用户取消' });

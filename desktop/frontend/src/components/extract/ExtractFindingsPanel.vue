@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import type { ExtractFinding } from './types';
+import { computed } from 'vue';
+import { formatBytes } from '../../utils/format';
+import type { ExtractFinding, ExtractScanCoverage } from './types';
 
 // 每页档位：几千条命中时 50/页要翻几十页，给几档让用户自己权衡（一页的渲染量有界）
 const PAGE_SIZES = [25, 50, 100, 200];
 
 // pageOffset / pageSize 给了缺省值：这两个值是「分页大小属于页面」时代的产物，页面已经显式
 // 传入；给默认值让只关心展示的调用方（测试、将来的纯展示用法）不必知道分页细节。
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   resultApp: string;
   findingQuery: string;
   findingCategories: { key: string; label: string; count: number }[];
@@ -20,7 +22,16 @@ withDefaults(defineProps<{
   // 每页条数：分页大小属于页面（ExtractView 决定），面板只负责展示与上报
   pageSize?: number;
   resultOutputDir: string;
+  // 扫描覆盖摘要：缺省表示调用方没有这份数据（例如旧的测试夹具），不渲染。
+  coverage?: ExtractScanCoverage;
 }>(), { pageSize: 50, pageOffset: 0 });
+
+// 只列前三条：问题清单是提示，不是日志；总数由 issues_omitted 说明。
+const coverageIssues = computed(() => (props.coverage?.issues ?? []).slice(0, 3));
+// 读取/遍历失败是结果可信度问题，和「条数多少」不是一类信息，单独着色。
+const coverageHasErrors = computed(() => (props.coverage?.read_errors ?? 0) + (props.coverage?.walk_errors ?? 0) > 0);
+// 分析上限来自后端，界面不写死「2 MB」——两者漂移时提示会变成假话。
+const fileLimitLabel = computed(() => formatBytes(props.coverage?.file_limit ?? 0));
 
 const emit = defineEmits<{
   'update:findingQuery': [value: string];
@@ -49,6 +60,16 @@ const emit = defineEmits<{
           <button v-for="item in findingCategories" :key="item.key" class="chip" :class="{ active: categoryFilter === item.key }" :data-testid="`category-${item.key}`" type="button" @click="emit('update:categoryFilter', item.key)">{{ item.label }} <span class="chip-count">{{ item.count }}</span></button>
         </div>
       </div>
+
+      <!-- 覆盖摘要跟着结果一起展示：0 条命中时，用户得先知道「扫了多少」，
+           才能判断是没命中还是没扫到。 -->
+      <p v-if="coverage" class="scan-coverage" :class="{ warn: coverageHasErrors }" data-testid="scan-coverage">
+        已分析 {{ coverage.analyzed_files }} / {{ coverage.candidate_files }} 个候选文件（{{ formatBytes(coverage.analyzed_bytes) }} / {{ formatBytes(coverage.total_bytes) }}）<template v-if="coverage.ignored_files">；跳过 {{ coverage.ignored_files }} 个非源码文件</template><template v-if="coverage.truncated_files">；{{ coverage.truncated_files }} 个超过 {{ fileLimitLabel }}，仅分析前 {{ fileLimitLabel }}</template><template v-if="coverage.read_errors">；{{ coverage.read_errors }} 个读取失败</template><template v-if="coverage.walk_errors">；{{ coverage.walk_errors }} 个目录访问失败</template>
+      </p>
+      <ul v-if="coverageIssues.length" class="scan-issues" data-testid="scan-issues">
+        <li v-for="issue in coverageIssues" :key="`${issue.file}:${issue.error}`">{{ issue.file }}：{{ issue.error }}</li>
+        <li v-if="coverage?.issues_omitted">另有 {{ coverage.issues_omitted }} 条未显示</li>
+      </ul>
 
       <template v-if="visibleFindings.length">
         <div class="table-wrap">
@@ -96,6 +117,13 @@ const emit = defineEmits<{
 .findings-panel > .panel-header,
 .findings-panel > .panel-section,
 .findings-panel > .finding-pagination { flex: none; }
+
+/* 覆盖摘要与问题清单同属固定框：它们回答「这份结果覆盖了什么」，
+   不随表格滚动。 */
+.scan-coverage { color: var(--muted); flex: none; font-size: .76rem; margin: 0; padding: 0 .7rem .45rem; }
+.scan-coverage.warn { color: var(--warning); }
+.scan-issues { color: var(--muted); flex: none; font-size: .72rem; list-style: none; margin: 0; padding: 0 .7rem .5rem; }
+.scan-issues li { overflow-wrap: anywhere; }
 
 /* 表头这排只是标题、查找和复制，高度按内容压到最小，省下的都给结果表。标题里的
    appid 长短不一，换行会把这一排顶成两行（按钮跟着掉下去），所以标题自己截断、

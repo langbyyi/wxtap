@@ -41,4 +41,29 @@ describe('ExtractFindingsPanel', () => {
     expect(wrap.find('.finding-pagination').exists()).toBe(false);
     expect(wrapper.get('.findings-panel .finding-pagination').text()).toContain('第 1 / 3 页');
   });
+
+  // 0 条命中时，覆盖摘要必须说明扫了多少、哪些没扫到；否则干净结果与残缺扫描
+  // 在界面上长得一样。
+  it('reports scan coverage and unreadable files next to the results', () => {
+    const wrapper = mount(ExtractFindingsPanel, {
+      props: {
+        resultApp: 'wx1', findingQuery: '', findingCategories: [], categoryFilter: 'all',
+        visibleFindings: [], pagedFindings: [], findingPage: 1, findingPageCount: 1, resultOutputDir: 'C:/out',
+        coverage: {
+          candidate_files: 4, analyzed_files: 3, ignored_files: 1, truncated_files: 1,
+          read_errors: 1, walk_errors: 0, file_limit: 2_000_000,
+          analyzed_bytes: 2_500_000, total_bytes: 4_000_000,
+          issues: [{ file: 'huge.js', error: 'permission denied' }],
+        },
+      },
+    });
+
+    const text = wrapper.get('[data-testid="scan-coverage"]').text();
+    expect(text).toContain('已分析 3 / 4 个候选文件');
+    expect(text).toContain('2.5 MB / 4.0 MB');
+    expect(text).toContain('1 个超过 2.0 MB，仅分析前 2.0 MB');
+    expect(text).toContain('1 个读取失败');
+    expect(wrapper.get('[data-testid="scan-issues"]').text()).toContain('huge.js：permission denied');
+    expect(wrapper.get('[data-testid="scan-coverage"]').classes()).toContain('warn');
+  });
 });

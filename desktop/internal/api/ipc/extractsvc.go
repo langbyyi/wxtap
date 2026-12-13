@@ -253,14 +253,15 @@ func DecompilePackages(wxapkgPaths []string, outDir, appID string) ([]string, er
 
 // ScanReport is the saved report plus a compact summary for the UI.
 type ScanReport struct {
-	AppID     string            `json:"appid"`
-	Name      string            `json:"name"`
-	Time      string            `json:"time"`
-	JSCount   int               `json:"js_count"`
-	TotalSize int64             `json:"total_size"`
-	Result    extract.Analysis  `json:"result"`
-	Summary   map[string]int    `json:"summary"`
-	Findings  []extract.Finding `json:"findings,omitempty"`
+	AppID     string               `json:"appid"`
+	Name      string               `json:"name"`
+	Time      string               `json:"time"`
+	JSCount   int                  `json:"js_count"`
+	TotalSize int64                `json:"total_size"`
+	Result    extract.Analysis     `json:"result"`
+	Summary   map[string]int       `json:"summary"`
+	Findings  []extract.Finding    `json:"findings,omitempty"`
+	Coverage  extract.ScanCoverage `json:"coverage"`
 }
 
 // Scan scans an unpacked applet directory for sensitive information. Results
@@ -287,6 +288,7 @@ func ScanProgress(dir, appID, name string, patterns map[string]string, progress 
 		TotalSize: result.TotalSize,
 		Result:    result.Analysis,
 		Findings:  result.Findings,
+		Coverage:  result.Coverage,
 		Summary:   map[string]int{},
 	}
 	for key, values := range result.Analysis {

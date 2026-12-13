@@ -409,6 +409,81 @@ func TestScanFilesWithPatternsReportsProgress(t *testing.T) {
 	}
 }
 
+// 覆盖情况要能区分「没有命中」与「没有扫到」：超限文件、被忽略的扩展名和
+// 实际分析字节数都必须如实上报。
+func TestScanFilesReportsCoverage(t *testing.T) {
+	dir := t.TempDir()
+	small := []byte(`var u = "https://cdn.test.com/x/y.png";`)
+	if err := os.WriteFile(filepath.Join(dir, "app.js"), small, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	huge := bytes.Repeat([]byte("a"), maxFileRead+1)
+	if err := os.WriteFile(filepath.Join(dir, "huge.js"), huge, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "icon.png"), []byte{0x89, 0x50, 0x4e, 0x47}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := ScanFilesWithPatterns(dir, nil)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	coverage := result.Coverage
+	if coverage.CandidateFiles != 2 || coverage.AnalyzedFiles != 2 {
+		t.Fatalf("candidate/analyzed = %d/%d, want 2/2", coverage.CandidateFiles, coverage.AnalyzedFiles)
+	}
+	if coverage.IgnoredFiles != 1 {
+		t.Fatalf("ignored = %d, want 1", coverage.IgnoredFiles)
+	}
+	if coverage.TruncatedFiles != 1 {
+		t.Fatalf("truncated = %d, want 1", coverage.TruncatedFiles)
+	}
+	if coverage.FileLimit != maxFileRead {
+		t.Fatalf("file limit = %d, want %d", coverage.FileLimit, maxFileRead)
+	}
+	if coverage.AnalyzedBytes != int64(len(small)+maxFileRead) {
+		t.Fatalf("analyzed bytes = %d, want %d", coverage.AnalyzedBytes, len(small)+maxFileRead)
+	}
+	if coverage.TotalBytes != int64(len(small)+len(huge)) {
+		t.Fatalf("total bytes = %d, want %d", coverage.TotalBytes, len(small)+len(huge))
+	}
+	if coverage.ReadErrors != 0 || coverage.WalkErrors != 0 || len(coverage.Issues) != 0 {
+		t.Fatalf("unexpected issues: %+v", coverage)
+	}
+	// 老字段的语义保持不变：total_size 仍是已分析文件的磁盘体积。
+	if result.TotalSize != int64(len(small)+len(huge)) {
+		t.Fatalf("total size = %d, want %d", result.TotalSize, len(small)+len(huge))
+	}
+}
+
+func TestScanFilesRejectsMissingDirectory(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, err := ScanFilesWithPatterns(missing, nil); err == nil {
+		t.Fatal("scanning a missing directory must fail instead of reporting a clean 0-file result")
+	}
+	file := filepath.Join(t.TempDir(), "not-a-dir.js")
+	if err := os.WriteFile(file, []byte("var a=1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanFilesWithPatterns(file, nil); err == nil {
+		t.Fatal("scanning a file path must fail instead of reporting a clean 0-file result")
+	}
+}
+
+func TestScanCoverageIssueCap(t *testing.T) {
+	coverage := ScanCoverage{}
+	for i := 0; i < maxScanIssues+5; i++ {
+		addScanIssue(&coverage, "file", os.ErrNotExist)
+	}
+	if len(coverage.Issues) != maxScanIssues {
+		t.Fatalf("issues = %d, want %d", len(coverage.Issues), maxScanIssues)
+	}
+	if coverage.IssuesOmitted != 5 {
+		t.Fatalf("omitted = %d, want 5", coverage.IssuesOmitted)
+	}
+}
+
 func contains(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {

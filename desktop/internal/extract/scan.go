@@ -22,6 +22,47 @@ type ScanResult struct {
 	TotalSize    int64     `json:"total_size"`
 	Analysis     Analysis  `json:"result"`
 	Findings     []Finding `json:"findings,omitempty"`
+	// Coverage states what the scan actually read. A scan that read nothing
+	// must not look like a scan that found nothing.
+	Coverage ScanCoverage `json:"coverage"`
+}
+
+// ScanCoverage separates "no finding" from "not scanned": the UI and agents
+// need both to decide whether a clean result means anything.
+//
+// TotalBytes is the on-disk size of every candidate file, including files that
+// failed to read. AnalyzedBytes is what actually entered the analyzer, so a
+// report on a project with oversized bundles can tell the user how much of the
+// source was examined.
+type ScanCoverage struct {
+	CandidateFiles int         `json:"candidate_files"`
+	AnalyzedFiles  int         `json:"analyzed_files"`
+	IgnoredFiles   int         `json:"ignored_files"`
+	TruncatedFiles int         `json:"truncated_files"`
+	ReadErrors     int         `json:"read_errors"`
+	WalkErrors     int         `json:"walk_errors"`
+	FileLimit      int         `json:"file_limit"`
+	AnalyzedBytes  int64       `json:"analyzed_bytes"`
+	TotalBytes     int64       `json:"total_bytes"`
+	Issues         []ScanIssue `json:"issues,omitempty"`
+	IssuesOmitted  int         `json:"issues_omitted,omitempty"`
+}
+
+// ScanIssue reports one unreadable file or directory. The list is capped so a
+// broken tree cannot balloon the response; IssuesOmitted counts the rest.
+type ScanIssue struct {
+	File  string `json:"file"`
+	Error string `json:"error"`
+}
+
+const maxScanIssues = 50
+
+func addScanIssue(coverage *ScanCoverage, file string, err error) {
+	if len(coverage.Issues) >= maxScanIssues {
+		coverage.IssuesOmitted++
+		return
+	}
+	coverage.Issues = append(coverage.Issues, ScanIssue{File: file, Error: err.Error()})
 }
 
 // ScanFiles walks a directory, analyzes every supported text source and
@@ -50,35 +91,65 @@ func ScanFilesWithPatternsProgress(dir string, patterns map[string]string, progr
 		}
 		compiled[name] = re
 	}
+	// A mistyped or missing root must not read as a clean 0-file scan.
+	info, statErr := os.Stat(dir)
+	if statErr != nil {
+		return ScanResult{}, fmt.Errorf("扫描目录不可用: %w", statErr)
+	}
+	if !info.IsDir() {
+		return ScanResult{}, fmt.Errorf("扫描路径不是目录: %s", dir)
+	}
 	var results []Analysis
-	result := ScanResult{Analysis: Analysis{}}
+	result := ScanResult{Analysis: Analysis{}, Coverage: ScanCoverage{FileLimit: maxFileRead}}
 	files := []string{}
 	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil {
+			result.Coverage.WalkErrors++
+			addScanIssue(&result.Coverage, relativeScanPath(dir, path), err)
+			return nil
+		}
+		if info == nil || info.IsDir() {
 			return nil
 		}
 		if !isScannableFile(info.Name()) {
+			result.Coverage.IgnoredFiles++
 			return nil
 		}
 		files = append(files, path)
 		return nil
 	})
+	result.Coverage.CandidateFiles = len(files)
 	for index, path := range files {
 		// Bounded read: the scanner only analyzes the first maxFileRead bytes
 		// (Analyze applies the same cap), so huge bundles cannot balloon
 		// memory. total_size still reports the on-disk size.
+		size := int64(0)
+		haveSize := false
+		if info, statErr := os.Stat(path); statErr == nil {
+			size = info.Size()
+			haveSize = true
+			result.Coverage.TotalBytes += size
+			if size > maxFileRead {
+				result.Coverage.TruncatedFiles++
+			}
+		}
 		data, err := readFileHead(path, maxFileRead)
 		if err != nil {
+			result.Coverage.ReadErrors++
+			addScanIssue(&result.Coverage, relativeScanPath(dir, path), err)
 			if progress != nil {
 				progress(index+1, len(files))
 			}
 			continue
 		}
+		result.Coverage.AnalyzedFiles++
+		result.Coverage.AnalyzedBytes += int64(len(data))
 		result.FilesScanned = append(result.FilesScanned, path)
-		if info, statErr := os.Stat(path); statErr == nil {
-			result.TotalSize += info.Size()
+		if haveSize {
+			result.TotalSize += size
 		} else {
 			result.TotalSize += int64(len(data))
+			result.Coverage.TotalBytes += int64(len(data))
 		}
 		content := string(data)
 		analysis := Analyze(content)

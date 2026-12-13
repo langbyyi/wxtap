@@ -39,6 +39,21 @@ export function prettyJson(value: unknown): string {
   return JSON.stringify(value ?? {}, null, 2);
 }
 
+// 扫描覆盖的体积展示：按 1000 进位（与扫描器 2 MB = 2,000,000 字节的
+// 上限同口径），避免把上限显示成 1.9 MB 这种自相矛盾的数。
+export function formatBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let size = value;
+  let unit = 0;
+  while (size >= 1000 && unit < units.length - 1) {
+    size /= 1000;
+    unit += 1;
+  }
+  const text = unit === 0 ? String(Math.round(size)) : size >= 100 ? size.toFixed(0) : size.toFixed(1);
+  return `${text} ${units[unit]}`;
+}
+
 // 详情正文展示上限（字符数）：与历史页 TrafficView 的正文展示上限（BODY_DISPLAY_LIMIT）同口径。
 // 页内钩子记录的返回体可能有几 MB，全量 stringify 再塞进 DOM 会把页面卡住数秒，超限只留前缀
 // 并明说截断（复制走全量，不受这里影响）。

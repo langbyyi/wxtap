@@ -59,7 +59,20 @@ type TrafficStats = {
 type DeleteResult = { deleted?: number; reclamationFailed?: boolean };
 
 // traffic.exportHar 的返回：ok + path = 已落盘；ok:false + reason = 用户取消（是回答不是错误）。
-type ExportHarResult = { ok: boolean; path?: string; reason?: string };
+// requested/exported/skipped* 报导出范围：不存在的 id、非 HTTP 记录和超出上限的
+// 条数不能被静默吞掉。
+type ExportHarResult = {
+  ok: boolean;
+  path?: string;
+  reason?: string;
+  scope?: 'recent' | 'selected';
+  requested?: number;
+  exported?: number;
+  skipped?: number;
+  skipped_missing?: number;
+  skipped_non_http?: number;
+  skipped_overflow?: number;
+};
 
 const PAGE_LIMIT = 100;
 // 每页条数（后端把 pageSize 钳在 1..1000，见 contracts/traffic.ts）：一页最多几百行，
@@ -753,7 +766,18 @@ async function exportHar() {
   try {
     const result = await backend.call<ExportHarResult>('traffic.exportHar', {});
     if (disposed) return;
-    if (result?.ok && result.path) notify(`已导出 ${result.path}`, 'success');
+    if (result?.ok && result.path) {
+      if (typeof result.exported !== 'number') {
+        notify(`已导出 ${result.path}`, 'success');
+      } else {
+        const skipped = result.skipped ?? 0;
+        const range = `请求 ${result.requested ?? 0} 条，写入 ${result.exported} 条`;
+        const detail = skipped
+          ? `，跳过 ${skipped} 条（记录不存在 ${result.skipped_missing ?? 0}、非 HTTP ${result.skipped_non_http ?? 0}、超出上限 ${result.skipped_overflow ?? 0}）`
+          : '';
+        notify(`已导出 ${range}${detail}：${result.path}`, skipped ? 'info' : 'success');
+      }
+    }
     else if (!result?.ok && result?.reason) notify('已取消导出', 'info');
     else notify('导出失败：后端没有返回保存路径', 'error');
   } catch (reason) {

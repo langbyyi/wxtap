@@ -55,3 +55,19 @@ export type ExtractFinding = {
   privilege?: string;
   tags?: string[];
 };
+
+// 扫描覆盖：区分「没有命中」与「没有扫到」。字段与后端 extract.ScanCoverage
+// 对齐；只显示，不参与筛选。
+export type ExtractScanCoverage = {
+  candidate_files: number;
+  analyzed_files: number;
+  ignored_files: number;
+  truncated_files: number;
+  read_errors: number;
+  walk_errors: number;
+  file_limit: number;
+  analyzed_bytes: number;
+  total_bytes: number;
+  issues?: { file: string; error: string }[];
+  issues_omitted?: number;
+};

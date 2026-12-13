@@ -2,13 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { backend } from '../api/bridge';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
-import { messageOf, prettyJson } from '../utils/format';
+import { formatBytes, messageOf, prettyJson } from '../utils/format';
 import { copyText, notify } from '../utils/notify';
 import PageHeader from '../components/PageHeader.vue';
 import ExtractLogPanel from '../components/extract/ExtractLogPanel.vue';
 import ExtractSelectionPanel from '../components/extract/ExtractSelectionPanel.vue';
 import ExtractFindingsPanel from '../components/extract/ExtractFindingsPanel.vue';
-import type { ExtractApp as App, ExtractFinding as Finding, ExtractPackage as Package } from '../components/extract/types';
+import type { ExtractApp as App, ExtractFinding as Finding, ExtractPackage as Package, ExtractScanCoverage } from '../components/extract/types';
 
 // 这里只声明页面真正读的字段：后端还给了 subject / icon_* / metadata_source /
 // indexed / status，界面一个都不显示，不必在模型里中转。
@@ -327,8 +327,9 @@ async function scan(app: App) {
 
 // 提取结果只保留在内存里：扫描完成即刷新右侧面板；扫过的小程序可以直接
 // 用「查看提取结果」切回去，没扫过的需要重扫。
-type ScanPayload = { findings?: Finding[]; output_dir?: string };
+type ScanPayload = { findings?: Finding[]; output_dir?: string; coverage?: ExtractScanCoverage };
 const scanStore = ref<Record<string, ScanPayload>>({});
+const resultCoverage = ref<ExtractScanCoverage | null>(null);
 
 function applyScanResult(appid: string, data: ScanPayload) {
   findings.value = data.findings ?? [];
@@ -336,7 +337,19 @@ function applyScanResult(appid: string, data: ScanPayload) {
   findingQuery.value = '';
   findingPage.value = 1;
   resultOutputDir.value = data.output_dir ?? '';
+  resultCoverage.value = data.coverage ?? null;
   resultApp.value = appid;
+}
+
+// 扫描完成的一句话摘要：命中数之外必须带上覆盖事实，否则「0 条」看起来像
+// 「干净」，而实际可能是文件被截断或读不到。
+function scanStatusText(filesScanned: number, findingsCount: number, coverage?: ExtractScanCoverage) {
+  if (!coverage) return `扫描完成：${filesScanned} 个文件，${findingsCount} 条匹配结果`;
+  const parts = [`已分析 ${coverage.analyzed_files}/${coverage.candidate_files} 个文件，${findingsCount} 条匹配结果`];
+  if (coverage.truncated_files) parts.push(`${coverage.truncated_files} 个超过 ${formatBytes(coverage.file_limit)} 仅分析前段`);
+  if (coverage.read_errors) parts.push(`${coverage.read_errors} 个读取失败`);
+  if (coverage.walk_errors) parts.push(`${coverage.walk_errors} 个目录访问失败`);
+  return `扫描完成：${parts.join('；')}`;
 }
 
 // 切换入口：把本次会话里已扫描过的结果换到右侧面板，不触发重新扫描。
@@ -353,6 +366,7 @@ function showResults(app: App) {
 function clearResults() {
   findings.value = [];
   resultOutputDir.value = '';
+  resultCoverage.value = null;
   resultApp.value = '';
 }
 function requestRemove(app: App) {
@@ -528,7 +542,7 @@ onMounted(() => {
   });
   // 扫描失败以后端事件而非 promise 拒绝报错：这里必须把失败态落到界面，
   // 否则小程序会被误标成「已扫描：0 条匹配结果」。
-  stopScanDone = backend.on<{ appid?: string; error?: string; findings?: Finding[]; output_dir?: string; findings_count?: number; result?: { files_scanned?: number } }>('extract_scan_done', (event) => {
+  stopScanDone = backend.on<{ appid?: string; error?: string; findings?: Finding[]; output_dir?: string; findings_count?: number; coverage?: ExtractScanCoverage; result?: { files_scanned?: number; coverage?: ExtractScanCoverage } }>('extract_scan_done', (event) => {
     if (event.error) {
       error.value = `扫描失败: ${event.error}`;
       running.value = '';
@@ -537,15 +551,16 @@ onMounted(() => {
     }
     const app = apps.value.find((item) => item.appid === event.appid);
     if (app) app.scanned = true;
+    const coverage = event.coverage ?? event.result?.coverage;
     // 扫描完成即把明细填进右侧面板，不需要再点一次“查看结果”。
     if (event.appid) {
-      const payload = { findings: event.findings, output_dir: event.output_dir };
+      const payload = { findings: event.findings, output_dir: event.output_dir, coverage };
       scanStore.value[event.appid] = payload;
       applyScanResult(event.appid, payload);
     }
     running.value = '';
     progress.value = 100;
-    status.value = `扫描完成：${event.result?.files_scanned ?? 0} 个文件，${event.findings_count ?? 0} 条匹配结果`;
+    status.value = scanStatusText(event.result?.files_scanned ?? 0, event.findings_count ?? 0, coverage);
     notify(status.value, 'success');
   });
   stopLog = backend.on<{ message?: string }>('extract_log', (event) => {
@@ -671,6 +686,7 @@ onBeforeUnmount(() => {
           :page-offset="(findingPage - 1) * findingsPerPage"
           :page-size="findingsPerPage"
           :result-output-dir="resultOutputDir"
+          :coverage="resultCoverage ?? undefined"
           @update:finding-query="findingQuery = $event"
           @update:category-filter="categoryFilter = $event"
           @copy-results="copyResults"

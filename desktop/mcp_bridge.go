@@ -157,7 +157,7 @@ func mcpScan(ctx context.Context, dir string, progress func(done, total int)) (m
 	// Keep the raw findings out of the summary payload; the caller fetches
 	// details via the report file. But include them (bounded by JSON size
 	// naturally) for small result sets.
-	report := map[string]any{"files_scanned": len(result.FilesScanned), "result": result.Analysis, "findings": result.Findings}
+	report := map[string]any{"files_scanned": len(result.FilesScanned), "result": result.Analysis, "findings": result.Findings, "coverage": result.Coverage}
 	raw, err := json.Marshal(report)
 	if err != nil {
 		return mcp.ScanResult{}, err

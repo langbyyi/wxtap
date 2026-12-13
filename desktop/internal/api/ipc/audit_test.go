@@ -155,6 +155,9 @@ func TestTrafficExportHarWritesParseableDocument(t *testing.T) {
 	if err != nil || result["path"] == nil {
 		t.Fatalf("导出 = %#v err=%v", result, err)
 	}
+	if result["scope"] != "recent" || result["requested"] != 1 || result["exported"] != 1 || result["skipped"] != 0 {
+		t.Fatalf("窗口导出的计数不对: %#v", result)
+	}
 	got, err := os.ReadFile(filepath.Join(dir, "s.har"))
 	if err != nil {
 		t.Fatalf("read har: %v", err)
@@ -193,6 +196,60 @@ func TestExportWithoutDialogFailsHonestly(t *testing.T) {
 	service := NewAuditService(openAuditFixture(t), nil, nil, nil, nil, nil)
 	if _, err := service.TrafficExportHar(context.Background(), TrafficExportHarParams{}); err == nil {
 		t.Fatal("无对话框必须报错")
+	}
+}
+
+// 显式导出必须说清楚「请求了几条、写入几条、其余为什么没写」：不存在的 id、
+// 非 HTTP 记录和重复 id 都不能静默消失。
+func TestTrafficExportHarReportsSkippedRecords(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer backend.Close()
+
+	repo := openAuditFixture(t)
+	httpRecord := auditHookRecord("rec-http", time.Now(), backend.URL+"/api")
+	nonHTTP := traffic.Record{
+		ID: "rec-cloud", Seq: 2, CapturedAt: time.Now(), APIType: "wx.cloud", Name: "callFunction",
+		Status: traffic.StatusSuccess, RequestBody: []byte(`{"name":"login"}`),
+	}
+	if _, err := traffic.Ingest(context.Background(), repo, []traffic.Record{httpRecord, nonHTTP}); err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	dir := t.TempDir()
+	service := NewAuditService(repo, nil, nil, nil, func(_, _ string) (string, bool, error) {
+		return filepath.Join(dir, "selected.har"), true, nil
+	}, nil)
+	result, err := service.TrafficExportHar(context.Background(), TrafficExportHarParams{
+		IDs: []string{"rec-http", "rec-cloud", "missing", "rec-http", " "},
+	})
+	if err != nil {
+		t.Fatalf("导出: %v", err)
+	}
+	if result["scope"] != "selected" {
+		t.Fatalf("scope = %v", result["scope"])
+	}
+	for key, want := range map[string]int{
+		"requested": 3, "exported": 1, "skipped": 2,
+		"skipped_missing": 1, "skipped_non_http": 1, "skipped_overflow": 0,
+	} {
+		if got, _ := result[key].(int); got != want {
+			t.Fatalf("%s = %v, want %d (%#v)", key, result[key], want, result)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "selected.har"))
+	if err != nil {
+		t.Fatalf("read har: %v", err)
+	}
+	var doc struct {
+		Log struct {
+			Entries []json.RawMessage `json:"entries"`
+		} `json:"log"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("HAR 必须可解析: %v", err)
+	}
+	if len(doc.Log.Entries) != 1 {
+		t.Fatalf("写入条目 = %d, want 1", len(doc.Log.Entries))
 	}
 }
 
