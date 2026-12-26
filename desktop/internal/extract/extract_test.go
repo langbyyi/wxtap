@@ -729,6 +729,39 @@ define("runtime.js", function(require,module,exports){exports.v=1;});`
 	}
 }
 
+// Minified bundles write a regex literal directly after `else` with no
+// separating space: `}else/^[a-z]+(\.[a-z]+)+/.test(e)&&...`. Without "else"
+// among the regex-start keywords the `/` was read as division, the state drifted
+// and a later "https://" string's `//` swallowed the rest of the line — the
+// module's closing brace included — until `matchingDelimiter` ran out of
+// input: `unterminated module 54.js in app-service.js`.
+func TestSplitAppServiceKeepsModulesAfterElseRegex(t *testing.T) {
+	const fixture = `define("54.js", function(require,module,exports){
+var e="x";if(t){}else/^[a-z]+(\.[a-z]+)+/.test(e)&&(e="https://".concat(e));exports.v=e;});
+define("55.js", function(require,module,exports){exports.v=2;});`
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "app-service.js"), []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	written, err := splitAppService(root)
+	if err != nil {
+		t.Fatalf("split app-service: %v", err)
+	}
+	if len(written) != 2 {
+		t.Fatalf("wrote %d modules, want 2: %v", len(written), written)
+	}
+	mod54, err := os.ReadFile(filepath.Join(root, "54.js"))
+	if err != nil {
+		t.Fatalf("54.js: %v", err)
+	}
+	if !strings.Contains(string(mod54), `else/^[a-z]+(\.[a-z]+)+/.test(e)&&(e="https://".concat(e))`) {
+		t.Fatalf("module 54.js body truncated: %q", mod54)
+	}
+	if _, err := os.ReadFile(filepath.Join(root, "55.js")); err != nil {
+		t.Fatalf("module after the else-regex was not restored: %v", err)
+	}
+}
+
 // A chunk compiled by WeChat's newer template runtime resolves to a chain of
 // functions instead of a node tree, so the export cannot be marshalled and the
 // step reports encoding/json's "unsupported type: func(...)". That message says

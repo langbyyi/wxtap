@@ -1,3 +1,6 @@
+import { readdirSync } from "node:fs";
+import { dirname } from "node:path";
+
 import { wmpfTargetError } from "./wmpf-target-error.js";
 
 export type ProcessInfo = {
@@ -38,6 +41,43 @@ export function isWindowsWeChatProcess(process: ProcessInfo): boolean {
     && /\\tencent\\weixin\\weixin\.exe$/i.test(process.parameters.path.replaceAll("/", "\\"));
 }
 
+/** Weixin 4.x installs outside Tencent's default directory just as readily,
+ * so the executable name is enough for the ancestor check; callers only apply
+ * this to processes that already carry a Tencent-owned RadiumWMPF host. */
+function isWeixinExecutable(process: ProcessInfo): boolean {
+  return process.name.toLowerCase() === "weixin.exe"
+    && typeof process.parameters.path === "string"
+    && /\\weixin\.exe$/i.test(process.parameters.path.replaceAll("/", "\\"));
+}
+
+/** Build number carried by a directory segment, e.g. \RadiumWMPF\25560\... */
+export function buildNumberFromPath(executablePath: string): number | undefined {
+  const matches = [...executablePath.matchAll(/[\\/](\d{4,})(?=[\\/]|$)/g)];
+  const text = matches.at(-1)?.[1];
+  if (text === undefined) return undefined;
+  const build = Number.parseInt(text, 10);
+  return Number.isSafeInteger(build) && build > 0 ? build : undefined;
+}
+
+/** Weixin 4.x keeps WeChatAppEx.exe directly under RadiumWMPF and puts the
+ * build in a sibling directory (RadiumWMPF\26318). Frida's metadata scope only
+ * exposes path/ppid, so the directory listing is the only build-number source
+ * for hosts whose own path carries none. */
+function buildNumberFromRadiumWmpfSiblings(executablePath: string): number | undefined {
+  if (!isXWeChatRadiumWmpfHostPath(executablePath)) return undefined;
+  let entries: string[];
+  try {
+    entries = readdirSync(dirname(executablePath));
+  } catch {
+    return undefined;
+  }
+  const builds = entries
+    .filter((entry) => /^\d+$/.test(entry))
+    .map((entry) => Number.parseInt(entry, 10))
+    .filter((build) => Number.isSafeInteger(build) && build > 0);
+  return builds.length === 0 ? undefined : Math.max(...builds);
+}
+
 function weChatInstallRoot(path: unknown): string | undefined {
   if (typeof path !== "string") return undefined;
   const normalised = path.replaceAll("/", "\\").toLowerCase();
@@ -46,13 +86,17 @@ function weChatInstallRoot(path: unknown): string | undefined {
   return index === -1 ? undefined : normalised.slice(0, index + marker.length);
 }
 
-function findWeChatAncestor(host: ProcessInfo, processesByPID: Map<number, ProcessInfo>): ProcessInfo | undefined {
+function findAncestor(
+  host: ProcessInfo,
+  processesByPID: Map<number, ProcessInfo>,
+  matches: (process: ProcessInfo) => boolean,
+): ProcessInfo | undefined {
   const visited = new Set<number>([host.pid]);
   let process = host;
   while (typeof process.parameters.ppid === "number" && process.parameters.ppid > 0) {
     const parent = processesByPID.get(process.parameters.ppid);
     if (parent === undefined || visited.has(parent.pid)) return undefined;
-    if (isWindowsWeChatProcess(parent)) return parent;
+    if (matches(parent)) return parent;
     visited.add(parent.pid);
     process = parent;
   }
@@ -83,9 +127,14 @@ export function findWindowsWmpfTarget(processes: ProcessInfo[]): WindowsWmpfTarg
     throw wmpfTargetError("no_ancestor", "未能定位微信主进程：请确认微信已登录且未被安全软件隔离");
   }
   const candidates = hosts.filter((host) => {
-    const ancestor = findWeChatAncestor(host, processesByPID);
+    const radiumHost = isXWeChatRadiumWmpfHostPath(host.parameters.path);
+    // Weixin 4.x may be installed anywhere; the RadiumWMPF host itself is the
+    // Tencent-owned evidence, so the ancestor only has to be Weixin.exe.
+    const ancestor = radiumHost
+      ? findAncestor(host, processesByPID, isWeixinExecutable)
+      : findAncestor(host, processesByPID, isWindowsWeChatProcess);
     if (ancestor === undefined) return false;
-    if (isXWeChatRadiumWmpfHostPath(host.parameters.path)) return true;
+    if (radiumHost) return true;
     if (isWeChatXPluginWmpfHostPath(host.parameters.path) && isOfficialWeChatExePath(ancestor.parameters.path)) {
       return true;
     }
@@ -97,15 +146,24 @@ export function findWindowsWmpfTarget(processes: ProcessInfo[]): WindowsWmpfTarg
   }
   const parent = candidates[0];
   const executablePath = parent.parameters.path;
-  const versionMatches = typeof executablePath === "string"
-    ? [...executablePath.matchAll(/[\\/](\d{4,})(?=[\\/]|$)/g)]
-    : [];
-  const versionText = typeof executablePath === "string"
-    ? (versionMatches.at(-1)?.[1] ?? executablePath.match(/\d+/g)?.at(-1))
+  const version = typeof executablePath === "string"
+    ? (buildNumberFromPath(executablePath) ?? buildNumberFromRadiumWmpfSiblings(executablePath))
     : undefined;
-  const version = versionText === undefined ? NaN : Number.parseInt(versionText, 10);
-  if (!Number.isSafeInteger(version) || version <= 0) {
+  if (version === undefined) {
     throw wmpfTargetError("no_version", "无法从微信路径推断 WMPF 构建号：请确认微信安装目录未被移动或改名");
   }
   return { pid: parent.pid, version };
+}
+
+/** Whether the process list shows a desktop WeChat. A bare Weixin.exe outside
+ * Tencent's directory does not count on its own: Weixin 4.x is accepted only
+ * when a Tencent-owned RadiumWMPF host runs under it. */
+export function isWindowsWeChatRunning(processes: ProcessInfo[]): boolean {
+  if (processes.some(isWindowsWeChatProcess)) return true;
+  const processesByPID = new Map(processes.map((process) => [process.pid, process]));
+  return processes.some((process) =>
+    process.name.toLowerCase() === "wechatappex.exe"
+    && isXWeChatRadiumWmpfHostPath(process.parameters.path)
+    && findAncestor(process, processesByPID, isWeixinExecutable) !== undefined
+  );
 }

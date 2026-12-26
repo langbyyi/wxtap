@@ -1,6 +1,10 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
-import { findWindowsWmpfTarget } from "./win32-target.js";
+import { findWindowsWmpfTarget, isWindowsWeChatRunning } from "./win32-target.js";
 
 describe("findWindowsWmpfTarget", () => {
   it("selects the current xwechat RadiumWMPF host under Weixin.exe", () => {
@@ -9,7 +13,7 @@ describe("findWindowsWmpfTarget", () => {
       {
         pid: 39484,
         name: "WeChatAppEx.exe",
-        parameters: { ppid: 3320, path: "C:\\Users\\Lang\\AppData\\Roaming\\Tencent\\xwechat\\xplugin\\plugins\\RadiumWMPF\\25560\\extracted\\runtime\\WeChatAppEx.exe" },
+        parameters: { ppid: 3320, path: "C:\\Users\\someone\\AppData\\Roaming\\Tencent\\xwechat\\xplugin\\plugins\\RadiumWMPF\\25560\\extracted\\runtime\\WeChatAppEx.exe" },
       },
       { pid: 3320, name: "Weixin.exe", parameters: { path: "D:\\Tencent\\Weixin\\Weixin.exe" } },
     ])).toEqual({ pid: 39484, version: 25560 });
@@ -27,12 +31,27 @@ describe("findWindowsWmpfTarget", () => {
     ])).toEqual({ pid: 39484, version: 25560 });
   });
 
-  it("rejects an xwechat host whose Weixin.exe ancestor is outside Tencent's Weixin install path", () => {
-    expect(() => findWindowsWmpfTarget([
+  it("accepts an xwechat host when Weixin.exe is installed outside Tencent's directory", () => {
+    expect(findWindowsWmpfTarget([
       { pid: 31, name: "WeChatAppEx.exe", parameters: { ppid: 10 } },
-      { pid: 10, name: "WeChatAppEx.exe", parameters: { ppid: 1, path: "C:\\Users\\Lang\\AppData\\Roaming\\Tencent\\xwechat\\xplugin\\plugins\\RadiumWMPF\\25560\\runtime\\WeChatAppEx.exe" } },
-      { pid: 1, name: "Weixin.exe", parameters: { path: "D:\\OtherProduct\\Weixin.exe" } },
-    ])).toThrow("未找到可验证的微信 WMPF 宿主");
+      { pid: 10, name: "WeChatAppEx.exe", parameters: { ppid: 1, path: "C:\\Users\\someone\\AppData\\Roaming\\Tencent\\xwechat\\xplugin\\plugins\\RadiumWMPF\\25560\\runtime\\WeChatAppEx.exe" } },
+      { pid: 1, name: "Weixin.exe", parameters: { path: "D:\\Weixin\\Weixin.exe" } },
+    ])).toEqual({ pid: 10, version: 25560 });
+  });
+
+  it("resolves the Weixin 4.x build from the RadiumWMPF sibling directory when the host path carries none", () => {
+    const root = mkdtempSync(join(tmpdir(), "wxtap-wmpf-"));
+    try {
+      const radium = join(root, "Tencent", "xwechat", "xplugin", "plugins", "RadiumWMPF");
+      mkdirSync(join(radium, "26318"), { recursive: true });
+      expect(findWindowsWmpfTarget([
+        { pid: 31, name: "WeChatAppEx.exe", parameters: { ppid: 10 } },
+        { pid: 10, name: "WeChatAppEx.exe", parameters: { ppid: 1, path: join(radium, "WeChatAppEx.exe") } },
+        { pid: 1, name: "Weixin.exe", parameters: { path: "D:\\Weixin\\Weixin.exe" } },
+      ])).toEqual({ pid: 10, version: 26318 });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("selects the parent shared by WeChatAppEx workers and reads its WMPF version", () => {
@@ -55,7 +74,7 @@ describe("findWindowsWmpfTarget", () => {
         name: "WeChatAppEx.exe",
         parameters: {
           ppid: 1,
-          path: "C:\\Users\\Lang\\AppData\\Roaming\\Tencent\\QQMusic\\wmpf\\2.2.3.465\\runtime\\WeChatAppEx.exe",
+          path: "C:\\Users\\someone\\AppData\\Roaming\\Tencent\\QQMusic\\wmpf\\2.2.3.465\\runtime\\WeChatAppEx.exe",
         },
       },
       { pid: 1, name: "QQMusic.exe", parameters: {} },
@@ -90,7 +109,7 @@ describe("findWindowsWmpfTarget", () => {
         name: "WeChatAppEx.exe",
         parameters: {
           ppid: 2,
-          path: "C:\\Users\\Lang\\AppData\\Roaming\\Tencent\\WeChat\\XPlugin\\Plugins\\WMPFRuntime\\18955\\extracted\\runtime\\WeChatAppEx.exe",
+          path: "C:\\Users\\someone\\AppData\\Roaming\\Tencent\\WeChat\\XPlugin\\Plugins\\WMPFRuntime\\18955\\extracted\\runtime\\WeChatAppEx.exe",
         },
       },
       { pid: 2, name: "WeChat.exe", parameters: { path: "C:\\Program Files\\Tencent\\WeChat\\WeChat.exe" } },
@@ -135,5 +154,32 @@ describe("findWindowsWmpfTarget", () => {
   });
   it("reports when no WeChatAppEx process is available", () => {
     expect(() => findWindowsWmpfTarget([])).toThrow("未找到微信 WMPF 宿主进程（WeChatAppEx.exe）");
+  });
+});
+
+describe("isWindowsWeChatRunning", () => {
+  const radiumWorker = {
+    pid: 31,
+    name: "WeChatAppEx.exe",
+    parameters: { ppid: 10, path: "C:\\Users\\someone\\AppData\\Roaming\\Tencent\\xwechat\\XPlugin\\Plugins\\RadiumWMPF\\WeChatAppEx.exe" },
+  };
+
+  it("recognises the official Tencent install", () => {
+    expect(isWindowsWeChatRunning([
+      { pid: 1, name: "Weixin.exe", parameters: { path: "C:\\Program Files\\Tencent\\Weixin\\Weixin.exe" } },
+    ])).toBe(true);
+  });
+
+  it("recognises a Weixin.exe installed outside Tencent's directory when a RadiumWMPF host runs under it", () => {
+    expect(isWindowsWeChatRunning([
+      radiumWorker,
+      { pid: 10, name: "Weixin.exe", parameters: { ppid: 1, path: "D:\\Weixin\\Weixin.exe" } },
+    ])).toBe(true);
+  });
+
+  it("does not treat a bare unrelated Weixin.exe as WeChat", () => {
+    expect(isWindowsWeChatRunning([
+      { pid: 1, name: "Weixin.exe", parameters: { path: "D:\\Weixin\\Weixin.exe" } },
+    ])).toBe(false);
   });
 });

@@ -481,7 +481,7 @@ func isJavaScriptRegexStart(source string, index int) bool {
 		previous--
 	}
 	switch source[previous+1 : end] {
-	case "return", "throw", "case", "delete", "void", "typeof", "instanceof", "in", "of", "new", "yield", "await":
+	case "return", "throw", "case", "else", "do", "finally", "delete", "void", "typeof", "instanceof", "in", "of", "new", "yield", "await":
 		return true
 	default:
 		return false
