@@ -105,7 +105,19 @@ const patchCDPFilter = (base, config) => {
 // the launch config. Without writing it there the miniapp never dials our
 // listener, so this is what makes 9421 work on those builds.
 const enableRemoteDebug = (launchConfigPtr, remoteDebugConfigPtr, struct) => {
-    const stringPtr = launchConfigPtr.add(struct.WebSocketURLStringOffset);
+    // Newer builds keep the std::string behind a tagged pointer (low two bits
+    // are flags) rather than inline in the launch config.
+    const stringBase = struct.WebSocketURLStringPointerOffset !== undefined
+        ? launchConfigPtr
+            .add(struct.WebSocketURLStringPointerOffset)
+            .readPointer()
+            .and(uint64("0xfffffffffffffffc"))
+        : launchConfigPtr;
+    if (stringBase.isNull()) {
+        send("[hook:error] websocket url string pointer is null");
+        return;
+    }
+    const stringPtr = stringBase.add(struct.WebSocketURLStringOffset);
     // C++ small-string optimisation: byte 23 holds the length, and a negative
     // value there means the 23 inline bytes are a {pointer, length, capacity}
     // triple instead.
@@ -168,7 +180,17 @@ const patchLoadStart = (base, config) => {
                         .readPointer()
                         .add(struct.RemoteDebugConfigOffsets[1])
                         .readPointer();
-                    scenePtr = remoteDebugConfigPtr.add(struct.SceneOffset);
+                    if (struct.ScenePointerOffset !== undefined) {
+                        // 26791+ moved the scene behind another pointer, with a
+                        // module-global fallback when that field is null.
+                        const holder = remoteDebugConfigPtr
+                            .add(struct.ScenePointerOffset)
+                            .readPointer();
+                        if (holder.isNull()) return;
+                        scenePtr = holder.add(struct.SceneOffset);
+                    } else {
+                        scenePtr = remoteDebugConfigPtr.add(struct.SceneOffset);
+                    }
                 } else {
                     const offsets = config.SceneOffsets;
                     launchConfigPtr = args[0]

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { EngineStatus, RuntimeAdapter, WeChatHost } from "./engine.js";
 import { findMacWmpfTarget } from "./darwin-target.js";
 import { addressTableCoverage } from "./address-table.js";
-import { findWindowsWmpfTarget, isWindowsWeChatProcess, type ProcessInfo } from "./win32-target.js";
+import { buildNumberFromPath, findWindowsWmpfTarget, isWindowsWeChatRunning, type ProcessInfo } from "./win32-target.js";
 import { wmpfTargetFailureCode } from "./wmpf-target-error.js";
 import { MIN_AUTODETECT_BUILD, MODERN_LAYOUT_BUILD, parseDetectedWindowsTable, type DetectedWindowsOffsets, type WindowsAddressTable } from "./windows-auto-detect.js";
 
@@ -169,35 +169,60 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
       return this.status();
     }
     const device = await this.getDevice();
-    const target = await this.platform.findTarget(await device.enumerateProcesses({ scope: "metadata" }));
+    const processes = await device.enumerateProcesses({ scope: "metadata" });
+    const target = await this.platform.findTarget(processes);
     const hook = await readFile(join(this.resourceRoot, "frida", "hook.js"), "utf8");
     if (!hook.includes("@@CONFIG@@")) throw new Error("frida hook is missing @@CONFIG@@ placeholder");
-    let config = await this.readStaticConfig(target.version);
+    let version = target.version;
+    let config = await this.readStaticConfig(version);
     let session: FridaSession | undefined;
+
+    // Weixin 4.x keeps several RadiumWMPF builds side by side and the host
+    // path carries no build number, so findTarget falls back to the newest
+    // sibling directory. That can be a build WeChat never loaded (e.g. a
+    // leftover download), and hooking a table from another build patches
+    // wrong addresses. When the build was inferred, ask the attached host
+    // which flue.dll it actually loaded and prefer that build's table.
+    const hostPath = processes.find((process) => process.pid === target.pid)?.parameters.path;
+    if (this.platform.configDir === "win"
+      && (typeof hostPath !== "string" || buildNumberFromPath(hostPath) === undefined)) {
+      session = await this.attachTarget(device, target.pid);
+      const loaded = await this.probeLoadedBuild(session);
+      if (loaded !== undefined && loaded !== version) {
+        const loadedConfig = await this.readStaticConfig(loaded);
+        if (loadedConfig !== undefined) {
+          console.error(`[core] 宿主实际加载 WMPF ${loaded}（目录推断为 ${version}），改用该构建的地址表`);
+          version = loaded;
+          config = loadedConfig;
+        }
+      }
+    }
+
     if (config !== undefined) {
       // Note: do not gate attach on this.hostArch() here — hostArch() is Node's
       // arch (e.g. x64 under Rosetta), whereas hook.js inspects the target
       // WeChat process's own Process.arch inside resolveArchConfig().
-      console.error(`[core] 使用静态地址表：微信构建 ${target.version}`);
+      console.error(`[core] 使用静态地址表：微信构建 ${version}`);
     } else {
-      if (!this.canAutoDetect(target.version)) {
+      if (!this.canAutoDetect(version)) {
         // Offset autodetection is a Windows-PE scanner (frida/autodetect/win.js).
         // macOS has no counterpart for Mach-O, and even on Windows it only
         // recovers the older struct layout, so either way the build needs a
         // table rather than an attach that would hook nothing.
-        throw new Error(`缺少微信版本 ${target.version} 的地址表：${this.missingTableNote(target.version)}`);
+        if (session !== undefined) await this.release(session);
+        throw new Error(`缺少微信版本 ${version} 的地址表：${this.missingTableNote(version)}`);
       }
-      console.error(`[core] 构建 ${target.version} 无静态地址表，开始自动检测偏移`);
-      session = await this.attachTarget(device, target.pid);
+      console.error(`[core] 构建 ${version} 无静态地址表，开始自动检测偏移`);
+      session ??= await this.attachTarget(device, target.pid);
       try {
-        const detected = await this.detectWindowsConfig(session, target.version);
+        const detected = await this.detectWindowsConfig(session, version);
         config = detected;
         console.error(`[core] 自动检测完成：LoadStart=${detected.LoadStartHookOffset} CDPFilter候选=${detected.CDPFilterHookOffsets?.length ?? 1} 个`);
       } catch (error) {
         await this.release(session);
         // 自动检测的原始错误是英文内部信息，界面会原样展示，这里补上中文语境。
         const detail = error instanceof Error ? error.message : String(error);
-        throw new Error(`微信构建 ${target.version} 无静态地址表，自动检测失败：${detail}`, { cause: error });
+        throw new Error(`微信构建 ${version} 无静态地址表，自动检测失败：${detail}`, { cause: error });
       }
     }
     const source = hook.replace("@@CONFIG@@", () => JSON.stringify(config));
@@ -305,7 +330,7 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
 
   private weChatProcessPresent(processes: ProcessInfo[]): boolean {
     return this.platform.configDir === "win"
-      ? processes.some(isWindowsWeChatProcess)
+      ? isWindowsWeChatRunning(processes)
       : processes.some((process) => process.name.toLowerCase() === "wechat");
   }
 
@@ -366,6 +391,41 @@ export class WmpfFridaRuntime implements RuntimeAdapter {
         }
         throw error;
       });
+  }
+
+  /** Build the attached host actually has loaded. RadiumWMPF's directory
+   * layout puts the build in the flue.dll module path, which is the only
+   * authoritative answer when sibling directories disagree. */
+  private async probeLoadedBuild(session: FridaSession): Promise<number | undefined> {
+    const probe = await session.createScript(
+      'const module = Process.findModuleByName("flue.dll"); send(module === null ? null : module.path);',
+    );
+    try {
+      const path = await new Promise<unknown>((resolve) => {
+        let settled = false;
+        const finish = (value: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(undefined), 5000);
+        if (probe.message === undefined) {
+          finish(undefined);
+          return;
+        }
+        probe.message.connect((message) => {
+          const { type, payload } = message as { type?: string; payload?: unknown };
+          if (type === "send") finish(payload);
+        });
+        probe.load().catch(() => finish(undefined));
+      });
+      return typeof path === "string" ? buildNumberFromPath(path) : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      await probe.unload().catch(() => undefined);
+    }
   }
 
   private async detectWindowsConfig(session: FridaSession, version: number): Promise<WindowsAddressTable> {
